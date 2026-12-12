@@ -1,0 +1,394 @@
+"""OpenCodeHarness tests against recorded HTTP (respx). No live service needed."""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+import respx
+import rota
+from rota.harnesses.base import DecisionRequest, SessionPermissions, SessionRequest
+from rota.harnesses.opencode import OpenCodeError, discover_url, parse_model_ref
+from rota.models import ConfigError
+
+BASE = "http://testserver"
+
+
+def _create_body(mock, n: int = 0) -> dict:
+    """The parsed body of the nth POST /api/session call, wherever it sits in
+    the recorded call list (the agent-listing GET may precede it)."""
+    import json
+
+    bodies = [
+        json.loads(call.request.content)
+        for call in mock.calls
+        if call.request.method == "POST" and call.request.url.path == "/api/session"
+    ]
+    if not bodies:
+        raise AssertionError("no POST /api/session call recorded")
+    return bodies[n]
+
+
+def _session_request(read_only=False, model="z-ai/glm-5.3"):
+    return SessionRequest(
+        agent="polisher",
+        model=model,
+        prompt="edit the pages",
+        permissions=SessionPermissions(read=["/w/docs", "/w/dist"], write=["/w/dist"]),
+        read_only=read_only,
+    )
+
+
+def test_parse_model_ref():
+    assert parse_model_ref("z-ai/glm-5.3") == {"providerID": "z-ai", "id": "glm-5.3"}
+    assert parse_model_ref("openai/gpt-5.2#mini") == {
+        "providerID": "openai",
+        "id": "gpt-5.2",
+        "variant": "mini",
+    }
+    with pytest.raises(ConfigError, match="providerID/modelID"):
+        parse_model_ref("glm-5.3")
+
+
+def test_discover_url_explicit():
+    assert discover_url("http://custom:1234") == "http://custom:1234"
+
+
+def test_discover_url_falls_back_to_default(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("no opencode")
+
+    monkeypatch.setattr("subprocess.run", boom)
+    assert discover_url(None) == "http://127.0.0.1:13420"
+
+
+def _mock_session_flow(respx_mock, *, session_id="ses_1", finish="stop", cost=0.05):
+    respx_mock.post(f"{BASE}/api/session").mock(
+        return_value=httpx.Response(200, json={"data": {"id": session_id}})
+    )
+    respx_mock.post(f"{BASE}/api/session/{session_id}/prompt").mock(
+        return_value=httpx.Response(200, json={"data": {"id": "msg_1"}})
+    )
+    respx_mock.get(f"{BASE}/api/session/{session_id}/permission").mock(
+        return_value=httpx.Response(200, json={"data": []})
+    )
+    respx_mock.post(f"{BASE}/api/experimental/session/{session_id}/wait").mock(
+        return_value=httpx.Response(204)
+    )
+    respx_mock.get(f"{BASE}/api/session/{session_id}/message").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"type": "user", "id": "u1", "text": "edit the pages"},
+                    {
+                        "type": "assistant",
+                        "id": "a1",
+                        "content": [
+                            {"type": "reasoning", "text": "thinking..."},
+                            {"type": "text", "text": "Edited 3 pages."},
+                            {"type": "text", "text": " Done."},
+                        ],
+                        "finish": finish,
+                    },
+                ]
+            },
+        )
+    )
+    respx_mock.get(f"{BASE}/api/session/{session_id}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "id": session_id,
+                    "cost": cost,
+                    "tokens": {
+                        "input": 100,
+                        "output": 50,
+                        "reasoning": 10,
+                        "cache": {"read": 0, "write": 0},
+                    },
+                }
+            },
+        )
+    )
+    respx_mock.delete(f"{BASE}/api/session/{session_id}").mock(return_value=httpx.Response(204))
+
+
+@respx.mock
+def test_run_session_happy_path():
+    harness = rota.OpenCodeHarness(url=BASE)
+    _mock_session_flow(respx)
+    result = harness.run_session(_session_request())
+    assert result.text == "Edited 3 pages. Done."
+    assert result.usage is not None
+    assert result.usage.input_tokens == 100
+    assert result.usage.output_tokens == 50
+    assert result.usage.cost_usd == 0.05
+
+    body = _create_body(respx)
+    assert body["model"] == {"providerID": "z-ai", "id": "glm-5.3"}
+    assert body["title"] == "rota: polisher"
+    assert body["location"] == {"directory": "/w"}
+    assert "agent" not in body  # sessions run as the default agent
+    rules = body["permissions"]
+    # location-relative allow patterns (session location = common parent /w)
+    assert {"action": "read", "resource": "docs/*", "effect": "allow"} in rules
+    assert {"action": "read", "resource": "dist/*", "effect": "allow"} in rules
+    assert {"action": "glob", "resource": "docs/*", "effect": "allow"} in rules
+    assert {"action": "edit", "resource": "dist/*", "effect": "allow"} in rules
+    # terminal deny-all: anything not granted above is denied, never asked
+    assert rules[-1] == {"action": "*", "resource": "*", "effect": "deny"}
+
+    prompt = next(
+        c.request
+        for c in respx.calls
+        if c.request.method == "POST" and c.request.url.path.endswith("/prompt")
+    )
+    assert b"edit the pages" in prompt.content
+
+
+@respx.mock
+def test_run_session_read_only_gate_gets_no_edit_allow():
+    harness = rota.OpenCodeHarness(url=BASE)
+    _mock_session_flow(respx)
+    harness.run_session(_session_request(read_only=True))
+    body = _create_body(respx)
+    rules = body["permissions"]
+    assert not any(r["action"] == "edit" and r["effect"] == "allow" for r in rules)
+    assert rules[-1] == {"action": "*", "resource": "*", "effect": "deny"}
+
+
+@respx.mock
+def test_run_session_error_finish_raises():
+    harness = rota.OpenCodeHarness(url=BASE)
+    _mock_session_flow(respx, finish="error")
+    with pytest.raises(OpenCodeError, match="error"):
+        harness.run_session(_session_request())
+
+
+@respx.mock
+def test_headless_permission_responder_grants_and_rejects():
+    """A pending permission inside the guardrails is granted once; anything
+    else is rejected with a reason - a headless session must never hang."""
+    harness = rota.OpenCodeHarness(url=BASE)
+    _mock_session_flow(respx)
+    seen: list[dict] = []
+    answered = {"count": 0}
+
+    def pending_side_effect(request):
+        if answered["count"] >= 2:
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "pr_1",
+                        "sessionID": "ses_1",
+                        "action": "read",
+                        "resources": ["docs/page.md"],
+                    },
+                    {
+                        "id": "pr_2",
+                        "sessionID": "ses_1",
+                        "action": "shell",
+                        "resources": ["rm -rf /"],
+                    },
+                ]
+            },
+        )
+
+    def reply_side_effect(request):
+        import json
+
+        answered["count"] += 1
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    respx.route(method="GET", url=f"{BASE}/api/session/ses_1/permission").mock(
+        side_effect=pending_side_effect
+    )
+    respx.route(method="POST", url__regex=r".*/api/session/ses_1/permission/.*/reply").mock(
+        side_effect=reply_side_effect
+    )
+
+    result = harness.run_session(_session_request())
+    assert result.text == "Edited 3 pages. Done."
+    assert len(seen) == 2
+    assert seen[0]["decision"] == "once"  # read within docs/ -> granted
+    assert seen[1]["decision"] == "reject"  # shell -> rejected, with a reason
+    assert "guardrail" in seen[1]["message"]
+
+
+@respx.mock
+def test_session_timeout_is_bounded():
+    """A session that never settles (here: a permission ask that keeps coming
+    back) fails with the harness timeout instead of hanging forever."""
+    harness = rota.OpenCodeHarness(url=BASE, timeout=0.2)
+    _mock_session_flow(respx)
+    respx.route(method="GET", url=f"{BASE}/api/session/ses_1/permission").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "pr_1",
+                        "sessionID": "ses_1",
+                        "action": "shell",
+                        "resources": ["something"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.route(method="POST", url__regex=r".*/api/session/ses_1/permission/.*/reply").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    with pytest.raises(OpenCodeError, match="did not finish"):
+        harness.run_session(_session_request())
+
+
+@respx.mock
+def test_run_session_retries_on_500():
+    harness = rota.OpenCodeHarness(url=BASE, retries=2)
+    route = respx.post(f"{BASE}/api/session")
+    route.side_effect = [
+        httpx.Response(500, json={}),
+        httpx.Response(200, json={"data": {"id": "ses_9"}}),
+    ]
+    _mock_session_flow(respx, session_id="ses_9")
+    result = harness.run_session(_session_request())
+    assert result.text == "Edited 3 pages. Done."
+
+
+@respx.mock
+def test_decide_returns_vocabulary_choice():
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/experimental/generate/decisions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "answers": [
+                        {
+                            "type": "choice",
+                            "name": "verdict",
+                            "choice": "invalid",
+                            "probabilities": [],
+                            "confidence": 0.9,
+                        }
+                    ],
+                    "cost": 0.01,
+                    "tokens": {"input": 20, "output": 2},
+                }
+            },
+        )
+    )
+    result = harness.decide(
+        DecisionRequest(
+            agent="reviewer",
+            model="prov/beta",
+            report="Report: broken links.",
+            vocabulary=["valid", "invalid"],
+        )
+    )
+    assert result.decision == "invalid"
+    assert result.reason is None  # the engine uses the gate session report as reason
+    assert result.usage is not None and result.usage.cost_usd == 0.01
+
+    import json
+
+    body = json.loads(respx.calls[0].request.content)
+    assert body["model"] == {"providerID": "prov", "id": "beta"}
+    assert body["input"] == [{"type": "text", "text": "Report: broken links."}]
+    question = body["questions"][0]
+    assert question["type"] == "choice"
+    assert question["choices"] == [{"value": "valid"}, {"value": "invalid"}]
+
+
+@respx.mock
+def test_decide_error_answer_raises():
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/experimental/generate/decisions").mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": {"answers": [{"type": "error", "name": "verdict", "reason": "refused"}]}},
+        )
+    )
+    with pytest.raises(OpenCodeError, match="refused"):
+        harness.decide(
+            DecisionRequest(agent="reviewer", model="prov/beta", report="r", vocabulary=["valid"])
+        )
+
+
+@respx.mock
+def test_decide_falls_back_to_text_for_chat_models():
+    """A chat-only model is rejected by the decisions route; the harness falls
+    back to a one-shot generation, validated against the vocabulary."""
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/experimental/generate/decisions").mock(
+        return_value=httpx.Response(
+            422,
+            json={
+                "_tag": "UnsupportedModelError",
+                "message": "prov/beta is a chat model, not a decision model",
+            },
+        )
+    )
+    respx.post(f"{BASE}/api/experimental/generate/text").mock(
+        return_value=httpx.Response(200, json={"data": {"text": " invalid\n"}})
+    )
+    result = harness.decide(
+        DecisionRequest(
+            agent="reviewer",
+            model="prov/beta",
+            report="Report: stale links.",
+            vocabulary=["valid", "invalid"],
+        )
+    )
+    assert result.decision == "invalid"
+
+
+@respx.mock
+def test_decide_text_fallback_fails_closed_on_garbage():
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/experimental/generate/decisions").mock(
+        return_value=httpx.Response(
+            422,
+            json={
+                "_tag": "UnsupportedModelError",
+                "message": "prov/beta is a chat model, not a decision model",
+            },
+        )
+    )
+    respx.post(f"{BASE}/api/experimental/generate/text").mock(
+        return_value=httpx.Response(200, json={"data": {"text": "looks fine to me!"}})
+    )
+    with pytest.raises(OpenCodeError, match="vocabulary"):
+        harness.decide(
+            DecisionRequest(
+                agent="reviewer", model="prov/beta", report="r", vocabulary=["valid", "invalid"]
+            )
+        )
+
+
+@respx.mock
+def test_validate_models_rejects_unknown_and_disabled():
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.get(f"{BASE}/api/model").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"providerID": "z-ai", "id": "glm-5.3", "enabled": True},
+                    {"providerID": "openai", "id": "gpt-5.2", "enabled": False},
+                ]
+            },
+        )
+    )
+    with pytest.raises(ConfigError) as e:
+        harness.validate_models(["z-ai/glm-5.3", "openai/gpt-5.2", "ghost/model"])
+    assert "unknown model 'ghost/model'" in str(e.value)
+    assert "not enabled" in str(e.value)
+    harness.validate_models(["z-ai/glm-5.3"])  # no raise

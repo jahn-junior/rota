@@ -1,0 +1,72 @@
+"""CLI tests: `rota run` end-to-end against the fake harness."""
+
+from __future__ import annotations
+
+import yaml
+from rota.cli import main
+
+from conftest import DOC_REFINE, PROMPTS
+
+
+def _setup_project(tmp_path, harness="fake"):
+    (tmp_path / "rota.yaml").write_text(
+        yaml.safe_dump(
+            {
+                **DOC_REFINE,
+                "harness": harness,
+                "prompts": "prompts/",
+                "input": "docs/",
+                "output": "dist/",
+            }
+        ),
+        encoding="utf-8",
+    )
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "page.md").write_text("# Page\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name, text in PROMPTS.items():
+        (prompts / name).write_text(text, encoding="utf-8")
+
+
+def test_run_completes_with_fake_harness(tmp_path, monkeypatch, capsys, fake_harness_name):
+    _setup_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    code = main(["run"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "doc-refine: completed" in captured.out
+    assert (tmp_path / "dist" / "page.md").exists()
+
+
+def test_run_flags_override_yaml(tmp_path, monkeypatch, capsys, fake_harness_name):
+    _setup_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    code = main(["run", "--output", "flag_out"])
+    assert code == 0
+    assert (tmp_path / "flag_out" / "page.md").exists()
+    assert not (tmp_path / "dist").exists()  # YAML's output was overridden
+
+
+def test_run_missing_config_exits_2(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    code = main(["run"])
+    assert code == 2
+    assert "not found" in capsys.readouterr().err
+
+
+def test_run_config_error_exits_2(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "rota.yaml").write_text("agents: {}\n", encoding="utf-8")
+    code = main(["run"])
+    assert code == 2
+    assert "error" in capsys.readouterr().err
+
+
+def test_run_aborted_exits_1(tmp_path, monkeypatch, capsys, fake_harness_name):
+    _setup_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    code = main(["run", "--max-steps", "1"])
+    assert code == 1
+    assert "aborted" in capsys.readouterr().err
