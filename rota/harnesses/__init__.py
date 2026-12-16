@@ -11,6 +11,7 @@ from rota.harnesses.base import (
     DecisionRequest,
     DecisionResult,
     Harness,
+    HarnessError,
     SessionPermissions,
     SessionRequest,
     SessionResult,
@@ -34,6 +35,7 @@ def create_harness(name: str) -> Harness:
 __all__ = [
     "HARNESSES",
     "Harness",
+    "HarnessError",
     "OpenCodeError",
     "OpenCodeHarness",
     "create_harness",

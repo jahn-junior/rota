@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import rota
 import yaml
 from rota.cli import main
 
@@ -70,3 +71,24 @@ def test_run_aborted_exits_1(tmp_path, monkeypatch, capsys, fake_harness_name):
     code = main(["run", "--max-steps", "1"])
     assert code == 1
     assert "aborted" in capsys.readouterr().err
+
+
+def test_run_harness_startup_error_exits_2(tmp_path, monkeypatch, capsys):
+    from rota.harnesses.base import HarnessError
+
+    class BrokenHarness(rota.Harness):
+        def validate_models(self, models, location=None):
+            raise HarnessError("service unreachable")
+
+        def run_session(self, request):
+            raise NotImplementedError
+
+        def decide(self, request):
+            raise NotImplementedError
+
+    _setup_project(tmp_path, harness="broken")
+    monkeypatch.setitem(rota.harnesses.HARNESSES, "broken", BrokenHarness)
+    monkeypatch.chdir(tmp_path)
+    code = main(["run"])
+    assert code == 2
+    assert "service unreachable" in capsys.readouterr().err

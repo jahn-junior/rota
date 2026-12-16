@@ -29,9 +29,24 @@ def test_valid_network_loads(net):
     assert sorted(net.models()) == ["prov/alpha", "prov/beta"]
 
 
-def test_name_defaults_to_none_without_key():
+def test_name_defaults_to_network_without_key():
     net = rota.load({"agents": _agents()})
     assert net.name == "network"
+
+
+def test_name_falls_back_to_file_stem(tmp_path):
+    import yaml
+
+    p = tmp_path / "my-pipeline.yaml"
+    p.write_text(yaml.safe_dump({"agents": _agents()}), encoding="utf-8")
+    net = rota.load(p)
+    assert net.name == "my-pipeline"
+
+
+def test_empty_optional_top_level_fields_rejected():
+    for field in ("name", "harness", "prompts", "input", "output"):
+        with pytest.raises(ConfigError, match=field):
+            _load(_agents(), **{field: "   "})
 
 
 def test_extra_top_level_key_rejected():
@@ -191,9 +206,25 @@ def test_load_missing_file():
 def test_inspect_renders_graph(net):
     text = net.inspect()
     assert "doc-refine" in text
-    assert "surveyor" in text
-    assert "reviewer [valid|invalid]" in text
+    assert "surveyor -> polisher" in text
+    assert "reviewer [valid|invalid] -> polisher (when: invalid), auditor (when: valid)" in text
     assert "auditor -> <sink>" in text
+
+
+def test_inspect_renders_nested_conditions():
+    n = rota.load(
+        {
+            "agents": {
+                "a": {
+                    "model": "m/x",
+                    "prompt": "a.md",
+                    "to": [{"agent": "b", "when": {"not": {"contains": "STOP"}}}],
+                },
+                "b": {"model": "m/x", "prompt": "b.md", "from": [{"agent": "a"}]},
+            }
+        }
+    )
+    assert "a -> b (when: not(contains='STOP'))" in n.inspect()
 
 
 def test_self_loop_must_be_mirrored():

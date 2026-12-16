@@ -6,7 +6,7 @@ import difflib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class Usage(BaseModel):
@@ -55,11 +55,11 @@ class RunResult(BaseModel):
     error: RunErrorInfo | None = None
     input: str
     output: str
-    context: dict[str, Contribution] = {}
-    trace: list[StepRecord] = []
+    context: dict[str, Contribution] = Field(default_factory=dict)
+    trace: list[StepRecord] = Field(default_factory=list)
     cost: float = 0.0
-    usage: Usage = Usage()
-    cost_by_agent: dict[str, float] = {}
+    usage: Usage = Field(default_factory=Usage)
+    cost_by_agent: dict[str, float] = Field(default_factory=dict)
 
     def to_json(self) -> str:
         return self.model_dump_json(indent=2)
@@ -69,48 +69,50 @@ class RunResult(BaseModel):
         return diff_trees(Path(self.input), Path(self.output))
 
 
-def _usage_of(record: StepRecord) -> Usage:
-    return record.usage or Usage()
-
-
 def aggregate(trace: list[StepRecord]) -> tuple[float, Usage, dict[str, float]]:
     cost = 0.0
-    usage = Usage()
+    any_priced = False
+    input_tokens = 0
+    output_tokens = 0
+    reasoning_tokens = 0
     by_agent: dict[str, float] = {}
     for record in trace:
-        u = _usage_of(record)
+        u = record.usage
+        if u is None:
+            continue
+        input_tokens += u.input_tokens
+        output_tokens += u.output_tokens
+        reasoning_tokens += u.reasoning_tokens
         if u.cost_usd is not None:
+            any_priced = True
             cost += u.cost_usd
             if record.agent:
                 by_agent[record.agent] = by_agent.get(record.agent, 0.0) + u.cost_usd
-        usage = Usage(
-            input_tokens=usage.input_tokens + u.input_tokens,
-            output_tokens=usage.output_tokens + u.output_tokens,
-            reasoning_tokens=usage.reasoning_tokens + u.reasoning_tokens,
-            cost_usd=cost if cost else None,
-        )
+    usage = Usage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        cost_usd=cost if any_priced else None,
+    )
     return cost, usage, by_agent
 
 
-def diff_trees(input_dir: Path, output_dir: Path) -> str:
+def diff_trees(input_path: Path, output_path: Path) -> str:
     """Unified diff across two files or directories. Added/removed files are listed."""
-    if input_dir.is_file():
-        out = list(
-            difflib.unified_diff(
-                input_dir.read_text(encoding="utf-8").splitlines(keepends=True),
-                output_dir.read_text(encoding="utf-8").splitlines(keepends=True),
-                fromfile=str(input_dir),
-                tofile=str(output_dir),
-            )
-        )
+    if not output_path.exists():
+        return "(no output workspace)\n"
+    if input_path.is_file():
+        a = input_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        b = output_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        out = list(difflib.unified_diff(a, b, fromfile=str(input_path), tofile=str(output_path)))
         return "".join(out) if out else "(no differences)\n"
 
-    in_files = {p.relative_to(input_dir) for p in input_dir.rglob("*") if p.is_file()}
-    out_files = {p.relative_to(output_dir) for p in output_dir.rglob("*") if p.is_file()}
+    in_files = {p.relative_to(input_path) for p in input_path.rglob("*") if p.is_file()}
+    out_files = {p.relative_to(output_path) for p in output_path.rglob("*") if p.is_file()}
     sections = []
     for rel in sorted(in_files | out_files):
-        src = input_dir / rel
-        dst = output_dir / rel
+        src = input_path / rel
+        dst = output_path / rel
         if rel not in in_files:
             sections.append(f"+++ added: {rel}\n")
             continue

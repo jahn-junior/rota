@@ -19,19 +19,14 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from rota.models import Condition
-from rota.templating import render, template_context
+from rota.models import Condition, ConfigError
+from rota.prompts import compose_prompt
 from rota.trace import Contribution, RunErrorInfo, RunResult, StepRecord, Usage, aggregate
 
 if TYPE_CHECKING:
     from rota.graph import Network
-
-
-# ---------------------------------------------------------------------------
-# Environment resolution (driver-side setup)
-# ---------------------------------------------------------------------------
 
 
 class RunEnv(BaseModel):
@@ -49,18 +44,21 @@ class RunEnv(BaseModel):
         output: str | None = None,
         prompts: str | None = None,
     ) -> RunEnv:
-        """Resolve run() kwargs over the YAML values; any key absent from both
-        is an error. Reads prompt files. Driver-side I/O."""
-        from rota.models import ConfigError
-
+        """Resolve run() kwargs (CWD-relative) over YAML values (rota.yaml-relative)
+        and read prompt files."""
+        yaml_base = net.source.parent if net.source is not None else Path.cwd()
         missing = []
         resolved: dict[str, str] = {}
         for key, override in (("input", input), ("output", output), ("prompts", prompts)):
-            value = override if override is not None else getattr(net.config, key, None)
-            if value is None:
-                missing.append(key)
+            if override is not None:
+                resolved[key] = str(Path(override).resolve())
             else:
-                resolved[key] = str(Path(value).resolve())
+                yaml_value = getattr(net.config, key, None)
+                if yaml_value is None:
+                    missing.append(key)
+                else:
+                    raw = Path(yaml_value)
+                    resolved[key] = str((raw if raw.is_absolute() else yaml_base / raw).resolve())
         if missing:
             raise ConfigError(
                 "run cannot start: no value for "
@@ -96,13 +94,8 @@ class RunEnv(BaseModel):
         return cls(input=str(in_path), output=str(out_path), templates=templates)
 
 
-# ---------------------------------------------------------------------------
-# Actions and results
-# ---------------------------------------------------------------------------
-
-
 class Action(BaseModel):
-    """A described side effect. One of exactly three kinds, in flight one at a time."""
+    """A described side effect. One of three kinds, in flight one at a time."""
 
     id: int
     kind: Literal["materialize", "session", "decide"]
@@ -110,7 +103,7 @@ class Action(BaseModel):
     model: str | None = None
     prompt: str | None = None
     report: str | None = None
-    vocabulary: list[str] = []
+    vocabulary: list[str] = Field(default_factory=list)
     read_only: bool = False
     input: str | None = None
     output: str | None = None
@@ -133,11 +126,6 @@ class ActionResult(BaseModel):
         return cls(action_id=action_id, kind="failure", error=cause)
 
 
-# ---------------------------------------------------------------------------
-# Run state
-# ---------------------------------------------------------------------------
-
-
 class RunState(BaseModel):
     """The complete, JSON-serializable state of one run."""
 
@@ -147,25 +135,21 @@ class RunState(BaseModel):
     network_name: str = "network"
     input: str
     output: str
-    templates: dict[str, str] = {}
+    templates: dict[str, str] = Field(default_factory=dict)
     materialized: bool = False
     decide_for: str | None = None
-    pending: list[str] = []
-    context: dict[str, Contribution] = {}
-    gate_reports: dict[str, str] = {}
+    pending: list[str] = Field(default_factory=list)
+    context: dict[str, Contribution] = Field(default_factory=dict)
+    gate_reports: dict[str, str] = Field(default_factory=dict)
     steps: int = 0
     max_steps: int | None = None
     next_action_id: int = 1
-    trace: list[StepRecord] = []
+    trace: list[StepRecord] = Field(default_factory=list)
     error: RunErrorInfo | None = None
-
-    # -- lifecycle ---------------------------------------------------------
 
     @classmethod
     def begin(cls, net: Network, env: RunEnv, max_steps: int | None = None) -> RunState:
         if max_steps is not None and max_steps < 1:
-            from rota.models import ConfigError
-
             raise ConfigError("max_steps must be >= 1")
         return cls(
             network_name=net.name,
@@ -200,23 +184,19 @@ class RunState(BaseModel):
         )
 
 
-# ---------------------------------------------------------------------------
-# The pure transition functions
-# ---------------------------------------------------------------------------
+def _compose_agent_prompt(net: Network, state: RunState, agent: str) -> str:
+    contributions = {name: state.context[name] for name in net.agents if name in state.context}
+    return compose_prompt(
+        state.templates[agent],
+        input=state.input,
+        output=state.output,
+        contributions=contributions,
+        read_only=net.agent(agent).is_gate(),
+    )
 
 
-def _render_prompt(net: Network, state: RunState, agent: str) -> str:
-    gates = {n for n, spec in net.agents.items() if spec.is_gate()}
-    contributions = {name: state.context.get(name) for name in net.agents}
-    ctx = template_context(state.input, state.output, contributions, gates)
-    return render(state.templates[agent], input=state.input, output=state.output, context=ctx)
-
-
-def _derive_action(net: Network, state: RunState) -> Action | None:
-    """The action that is next in flight, or None when the run is quiescent/over.
-
-    Shared by next_action and apply so both always agree.
-    """
+def next_action(net: Network, state: RunState) -> Action | None:
+    """Pure: the next action to execute, or None when the run is over."""
     if state.status != "running":
         return None
     if not state.materialized:
@@ -245,15 +225,10 @@ def _derive_action(net: Network, state: RunState) -> Action | None:
             kind="session",
             agent=agent,
             model=spec.model,
-            prompt=_render_prompt(net, state, agent),
+            prompt=_compose_agent_prompt(net, state, agent),
             read_only=spec.is_gate(),
         )
     return None
-
-
-def next_action(net: Network, state: RunState) -> Action | None:
-    """Pure: the next action to execute, or None when the run is over."""
-    return _derive_action(net, state)
 
 
 def _condition_subject(contribution: Contribution) -> str:
@@ -278,7 +253,7 @@ def _eval_condition(cond: Condition, subject: str) -> bool:
     return False
 
 
-def _when_fires(when, contribution: Contribution) -> bool:
+def _when_fires(when: str | Condition | None, contribution: Contribution) -> bool:
     if when is None:
         return True
     if isinstance(when, str):
@@ -294,8 +269,8 @@ def _fire_edges(net: Network, state: RunState, sender: str) -> None:
         if not _when_fires(link.when, contribution):
             continue
         target_spec = net.agent(link.agent)
-        recv = next((fl for fl in target_spec.from_ if fl.agent == sender), None)
-        if recv is not None and not _when_fires(recv.when, contribution):
+        matching_recvs = [fl for fl in target_spec.from_ if fl.agent == sender]
+        if matching_recvs and not any(_when_fires(fl.when, contribution) for fl in matching_recvs):
             continue
         if link.agent not in state.pending:
             state.pending = sorted(state.pending + [link.agent], key=lambda n: order[n])
@@ -306,7 +281,6 @@ def _record(state: RunState, **kwargs) -> None:
 
 
 def _check_finished(state: RunState) -> None:
-    """Called after each agent activation folds; decides completed vs aborted."""
     if state.decide_for is None and not state.pending:
         state.status = "completed"
     elif state.max_steps is not None and state.steps >= state.max_steps:
@@ -315,7 +289,7 @@ def _check_finished(state: RunState) -> None:
 
 def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
     """Pure fold: the next state given the driver's result for the outstanding action."""
-    action = _derive_action(net, state)
+    action = next_action(net, state)
     if action is None:
         raise ValueError("apply() called but no action is in flight")
     if result.action_id != action.id:
@@ -370,7 +344,6 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
             _check_finished(new)
         return new
 
-    # action.kind == "decide"
     vocabulary = action.vocabulary
     if result.decision not in vocabulary:
         new.status = "failed"
@@ -390,15 +363,15 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
         )
         return new
 
-    report = new.gate_reports.get(agent, "")
+    report = new.gate_reports.pop(agent, "")
+    reason = result.reason if result.reason is not None else report
     new.context[agent] = Contribution(
         agent=agent,
         kind="decision",
         text=report,
         decision=result.decision,
-        reason=result.reason if result.reason is not None else report,
+        reason=reason,
     )
-    new.gate_reports[agent] = report
     new.decide_for = None
     new.pending = new.pending[1:]
     new.steps += 1
@@ -408,18 +381,13 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
         action="decide",
         kind="decision",
         decision=result.decision,
-        reason=result.reason if result.reason is not None else report,
+        reason=reason,
         usage=result.usage,
         duration_ms=result.duration_ms,
     )
     _fire_edges(net, new, agent)
     _check_finished(new)
     return new
-
-
-# ---------------------------------------------------------------------------
-# Driver-side action execution helpers (used by Network.run and the CLI)
-# ---------------------------------------------------------------------------
 
 
 def materialize_workspace(action: Action) -> None:

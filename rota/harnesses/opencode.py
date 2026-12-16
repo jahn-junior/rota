@@ -20,8 +20,10 @@ from rota.harnesses.base import (
     DecisionRequest,
     DecisionResult,
     Harness,
+    HarnessError,
     SessionRequest,
     SessionResult,
+    common_parent,
 )
 from rota.models import ConfigError
 from rota.trace import Usage
@@ -30,7 +32,7 @@ DEFAULT_URL = "http://127.0.0.1:13420"
 AUTH_USER = "opencode"
 
 
-class OpenCodeError(RuntimeError):
+class OpenCodeError(HarnessError):
     pass
 
 
@@ -59,19 +61,18 @@ def discover_url(explicit: str | None = None) -> str:
 
 
 def discover_password(explicit: str | None = None) -> str | None:
-    """Explicit password -> $OPENCODE_SERVICE_PASSWORD -> the service
-    registration file (~/.config/opencode/service-prod.json)."""
+    """Explicit password -> $OPENCODE_SERVICE_PASSWORD -> ~/.config/opencode/service-prod.json."""
     if explicit:
         return explicit
     env = os.environ.get("OPENCODE_SERVICE_PASSWORD")
     if env:
         return env
-    for candidate in (
-        Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "opencode"
-        / "service-prod.json",
-        Path.home() / ".config" / "opencode" / "service-prod.json",
-    ):
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    candidates = [xdg / "opencode" / "service-prod.json"]
+    fallback = Path.home() / ".config" / "opencode" / "service-prod.json"
+    if fallback != candidates[0]:
+        candidates.append(fallback)
+    for candidate in candidates:
         try:
             if candidate.is_file():
                 data = json.loads(candidate.read_text(encoding="utf-8"))
@@ -84,12 +85,7 @@ def discover_password(explicit: str | None = None) -> str | None:
 
 
 def parse_model_ref(ref: str) -> dict:
-    """'providerID/modelID' (optional '#variant') -> OpenCode Model.Ref.
-
-    Model IDs may themselves contain slashes (e.g. 'openrouter/z-ai/glm-5.3'
-    is provider 'openrouter', id 'z-ai/glm-5.3'), so the FIRST slash is the
-    provider boundary.
-    """
+    """'providerID/modelID' (optional '#variant') -> OpenCode Model.Ref."""
     variant = None
     if "#" in ref:
         ref, variant = ref.split("#", 1)
@@ -99,19 +95,12 @@ def parse_model_ref(ref: str) -> dict:
             "(e.g. 'openrouter/z-ai/glm-5.3')"
         )
     provider_id, model_id = ref.split("/", 1)
+    if not provider_id or not model_id or (variant is not None and not variant):
+        raise ConfigError(f"invalid model ref {ref!r}: expected non-empty 'providerID/modelID'")
     model: dict = {"providerID": provider_id, "id": model_id}
     if variant:
         model["variant"] = variant
     return model
-
-
-def _common_parent(paths: list[str]) -> Path:
-    resolved = []
-    for raw in paths:
-        p = Path(raw)
-        p = p.parent if p.suffix or not p.is_dir() else p
-        resolved.append(p.resolve())
-    return Path(os.path.commonpath(resolved))
 
 
 class OpenCodeHarness(Harness):
@@ -159,18 +148,10 @@ class OpenCodeHarness(Harness):
         if self._client is None:
             self._client = self._new_client()
         budget = self.retries if retries is None else retries
-        if "timeout" in kwargs:
-            client = httpx.Client(
-                base_url=self._base_url(),
-                auth=self._client_auth(),
-                timeout=kwargs.pop("timeout"),
-            )
-        else:
-            client = self._client
         attempt = 0
         while True:
             try:
-                response = client.request(method, path, **kwargs)
+                response = self._client.request(method, path, **kwargs)
                 if response.status_code >= 500:
                     raise _Retryable(f"{method} {path} -> {response.status_code}")
                 if response.status_code == 401:
@@ -200,21 +181,24 @@ class OpenCodeHarness(Harness):
             self._client.close()
             self._client = None
 
+    def __enter__(self) -> OpenCodeHarness:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
     # -- guardrails --------------------------------------------------------
 
     @staticmethod
-    def _permission_rules(request: SessionRequest, location: str) -> tuple[list[dict], list[dict]]:
-        """Ordered rules; the last matching rule wins, so broad denies come last.
+    def _permission_rules(
+        request: SessionRequest, location: str
+    ) -> tuple[list[dict], dict[str, list[tuple[str, str]]]]:
+        """Build ordered permission rules (last match wins) and allowed scopes.
 
-        Producers: read input+output, edit output only. Gates: read only.
-        read_only is authoritative - a gate never gets an edit-allow rule.
-
-        OpenCode matches INTERNAL resources (inside the session location)
-        location-relative and external ones canonically absolute, so allow
-        patterns are computed relative to the location (roots outside it fall
-        back to absolute patterns). Returns (rules, scopes) where scopes are
-        the relative+absolute prefixes the headless permission responder may
-        grant per action.
+        Producers read input+output and edit output only; gates are read-only.
+        Internal resources match location-relative; a single file uses its exact
+        relative path, while a directory uses `<rel>/*`. A terminal deny-all
+        ensures unlisted actions are denied rather than asked or silently allowed.
         """
         read = [str(Path(r).resolve()) for r in request.permissions.read]
         write = (
@@ -235,21 +219,23 @@ class OpenCodeHarness(Harness):
                 scopes.append((rel, root))
             return scopes
 
+        def rule_prefix(rel: str, abs_root: str) -> str:
+            if not rel:
+                return "*"
+            if Path(abs_root).is_file():
+                return rel
+            return f"{rel}/*"
+
         read_scopes = scopes_for(read)
         write_scopes = scopes_for(write)
 
-        # Workspace-shaped allows first, then a terminal deny-all: the last
-        # matching rule wins, so every action not explicitly granted above
-        # (shell, automations, session management, MCP, code mode, ...) is
-        # DENIED - never an ask (nothing to hang on), and never the default
-        # policy's allow-everything.
         rules: list[dict] = []
-        for rel, _abs_root in read_scopes:
-            prefix = f"{rel}/*" if rel else "*"
+        for rel, abs_root in read_scopes:
+            prefix = rule_prefix(rel, abs_root)
             rules.append({"action": "read", "resource": prefix, "effect": "allow"})
             rules.append({"action": "glob", "resource": prefix, "effect": "allow"})
-        for rel, _abs_root in write_scopes:
-            prefix = f"{rel}/*" if rel else "*"
+        for rel, abs_root in write_scopes:
+            prefix = rule_prefix(rel, abs_root)
             rules.append({"action": "edit", "resource": prefix, "effect": "allow"})
         rules.append({"action": "*", "resource": "*", "effect": "deny"})
 
@@ -346,7 +332,7 @@ class OpenCodeHarness(Harness):
 
     def run_session(self, request: SessionRequest) -> SessionResult:
         roots = request.permissions.read + request.permissions.write
-        location = str(_common_parent(roots))
+        location = str(common_parent(roots))
 
         rules, scopes = self._permission_rules(request, location)
         body = {
@@ -388,11 +374,17 @@ class OpenCodeHarness(Harness):
         return SessionResult(text=text, usage=usage)
 
     def _session_digest(self, session_id: str) -> str:
-        """A compact digest of a session's recent messages, for failure errors.
-        Must never raise: forensics cannot be allowed to mask the failure."""
+        """Compact digest of recent messages for failure errors; never raises."""
         try:
             messages = (
-                self._request("GET", f"/api/session/{session_id}/message").json().get("data", [])
+                self._request(
+                    "GET",
+                    f"/api/session/{session_id}/message",
+                    retries=0,
+                    timeout=httpx.Timeout(5.0),
+                )
+                .json()
+                .get("data", [])
             )
         except Exception:
             return ""

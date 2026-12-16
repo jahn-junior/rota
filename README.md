@@ -98,15 +98,16 @@ structurally by the harness, not by prompt discipline. `input:` stays pristine;
 back. Rota refuses to overwrite an existing output path.
 
 **Agents.** Each agent runs as a fresh OpenCode session (tool-using,
-multi-step) with permissions derived from those guardrails. Its prompt file
-is rendered with three variables: `{{ input }}` and `{{ output }}` (the two
-path strings) and `{{ context.<agent> }}` (see below). Nothing else enters a
-prompt.
+multi-step) with permissions derived from those guardrails. Prompt files are
+plain text or Markdown with no special template syntax (safe for prompts
+containing code snippets with `{{ }}` or `{% %}`). The engine appends the
+workspace paths (`input` and `output`) and any prior agent context
+automatically when invoking each session.
 
 **Gates.** An agent with a `decision:` list is a gate. It runs a read-only
 session that reports findings, then commits a verdict through a constrained
 decision call - the answer must be one of the declared values or the run
-fails closed with a structured error. Gates pass the document tree through
+fails closed with a structured error. Gates pass the workspace through
 untouched; only routing changes. Their report is the verdict's reason.
 
 **Wiring.** `from` and `to` are lists of `{agent, when?}` links, mirrored on
@@ -117,18 +118,12 @@ response: `{contains: ...}`, `{equals: ...}`, `{matches: <regex>}`,
 `{not: ...}`, `{all: [...]}`, `{any: [...]}`. Agents with no `from` are
 entries; agents with no `to` are sinks. A link without `when` always fires.
 
-**Implicit context.** The engine carries each agent's latest contribution
+**Implicit context.** The engine passes each agent's latest contribution
 along automatically - producers contribute their response text, gates
-contribute `{{ context.<gate>.decision }}` and `{{ context.<gate>.reason }}`.
-Every agent can see it; each prompt decides what to render. Nothing enters a
-prompt unless its template renders it, and latest-wins bounds cycles. A
-rejected producer can render the gate's report:
-
-```
-{% if context.reviewer %}
-Your previous pass was marked invalid: {{ context.reviewer.reason }}
-{% endif %}
-```
+contribute their decision and reason - and latest-wins bounds cycles. When
+earlier agents have run, the engine attaches a `## Prior agent context`
+section to the prompt so downstream agents (and retried producers after an
+`invalid` gate verdict) see what happened without manual wiring.
 
 **Execution.** Sequential, deterministic: one action in flight, ready agents
 run in definition order, an agent runs when any of its `from` links fires.
@@ -260,9 +255,13 @@ docs/              input workspace (any file or directory)
 dist/              output workspace (created at run start)
 ```
 
-Paths are used as given (cwd-relative or absolute). A network may omit
-`harness`/`prompts`/`input`/`output` entirely and supply them per run - the
-same network definition can serve many input/output pairs.
+Relative paths inside `rota.yaml` resolve relative to `rota.yaml`'s directory,
+so `rota.load("path/to/rota.yaml").run()` is portable across working
+directories. Paths passed via `net.run(...)` overrides or CLI flags
+(`--input`, `--output`, `--prompts`) resolve relative to the current working
+directory. A network may omit `harness`/`prompts`/`input`/`output` entirely and
+supply them per run - the same network definition can serve many input/output
+pairs.
 
 ## Testing your networks
 

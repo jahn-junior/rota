@@ -64,13 +64,25 @@ def test_full_loop_with_rejection_then_approval(net, workspace):
 def test_gate_feedback_reaches_the_producer(net, workspace):
     fake = _scripted_fake()
     _run(net, workspace, fake)
+    surveyor_prompt = next(
+        c.prompt for c in fake.calls if isinstance(c, rota.SessionRequest) and c.agent == "surveyor"
+    )
+    assert "Prior agent context" not in surveyor_prompt
+    assert "Input (read-only):" in surveyor_prompt
+    assert "Output (writable):" in surveyor_prompt
+
+    reviewer_prompt = next(
+        c.prompt for c in fake.calls if isinstance(c, rota.SessionRequest) and c.agent == "reviewer"
+    )
+    assert "Output (read-only):" in reviewer_prompt
+
     polisher_prompts = [
         c.prompt for c in fake.calls if isinstance(c, rota.SessionRequest) and c.agent == "polisher"
     ]
     assert len(polisher_prompts) == 2
+    assert "Plan: standardize terminology." in polisher_prompts[0]
     assert "Report: page contradicts the plan." in polisher_prompts[1]
     assert "Report: page contradicts" not in polisher_prompts[0]
-    # template variables are rendered (the polisher template uses {{ output }})
     assert "dist" in polisher_prompts[0]
 
 
@@ -279,43 +291,6 @@ def test_state_json_roundtrip_mid_run(net, workspace):
     assert result.status == "completed"
 
 
-def _drive_step_protocol_from(net, env, fake, state):
-    from rota.engine import materialize_workspace
-
-    while (action := next_action(net, state)) is not None:
-        if action.kind == "materialize":
-            materialize_workspace(action)
-            result = rota.ActionResult(action_id=action.id, kind="materialize")
-        elif action.kind == "session":
-            write = [] if action.read_only else [env.output]
-            session = fake.run_session(
-                rota.SessionRequest(
-                    agent=action.agent,
-                    model=action.model,
-                    prompt=action.prompt,
-                    permissions=rota.SessionPermissions(read=[env.input, env.output], write=write),
-                    read_only=action.read_only,
-                )
-            )
-            result = rota.ActionResult(
-                action_id=action.id, kind="session", text=session.text, usage=session.usage
-            )
-        else:
-            decided = fake.decide(
-                rota.DecisionRequest(
-                    agent=action.agent,
-                    model=action.model,
-                    report=action.report,
-                    vocabulary=action.vocabulary,
-                )
-            )
-            result = rota.ActionResult(
-                action_id=action.id, kind="decision", decision=decided.decision, usage=decided.usage
-            )
-        state = apply(net, state, result)
-    return state.result()
-
-
 def test_next_action_is_stable_when_called_twice(net, workspace):
     env = RunEnv.build(
         net,
@@ -454,3 +429,143 @@ def test_diff_reports_changes(net, workspace):
     d = result.diff()
     assert "Original text" in d and "Edited text" in d
     assert "added: plan.md" in d
+
+
+def test_single_file_workspace_materialize_and_diff(tmp_path):
+    in_file = tmp_path / "doc.md"
+    in_file.write_text("Hello\n", encoding="utf-8")
+    out_file = tmp_path / "out.md"
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "a.md").write_text("Edit the output file.\n", encoding="utf-8")
+
+    net = rota.load({"agents": {"a": {"model": "m/x", "prompt": "a.md"}}})
+    result = net.run(
+        input=str(in_file),
+        output=str(out_file),
+        prompts=str(prompts),
+        harness=FakeHarness({"a": "done"}),
+    )
+    assert result.status == "completed"
+    assert out_file.read_text(encoding="utf-8") == "Hello\n"
+    assert result.diff() == "(no differences)\n"
+    out_file.write_text("Hello world\n", encoding="utf-8")
+    assert "+Hello world" in result.diff()
+
+
+def test_diff_handles_missing_output_workspace(net, workspace):
+    env = RunEnv.build(
+        net,
+        input=str(workspace / "docs"),
+        output=str(workspace / "dist"),
+        prompts=str(workspace / "prompts"),
+    )
+    state = RunState.begin(net, env)
+    action = next_action(net, state)
+    state = apply(net, state, rota.ActionResult.failure(action.id, "disk full"))
+    assert state.result().diff() == "(no output workspace)\n"
+
+
+def test_code_braces_in_prompts_pass_through_literally(tmp_path):
+    """Plain-text prompts must not interpret Jinja-like syntax in code examples."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "main.go").write_text("package main\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    snippet = "Fix Go template `{{ .Name }}`, Jinja `{% if x %}`, and GHA `${{ secrets.TOK }}`.\n"
+    (prompts / "fixer.md").write_text(snippet, encoding="utf-8")
+
+    n = rota.load({"agents": {"fixer": {"model": "m/x", "prompt": "fixer.md"}}})
+    fake = FakeHarness({"fixer": "fixed"})
+    result = n.run(
+        input=str(docs), output=str(tmp_path / "out"), prompts=str(prompts), harness=fake
+    )
+    assert result.status == "completed"
+    assert snippet.strip() in fake.calls[0].prompt
+
+
+def test_yaml_paths_resolve_relative_to_yaml_while_overrides_use_cwd(tmp_path, monkeypatch):
+    import yaml
+
+    project = tmp_path / "project"
+    (project / "prompts").mkdir(parents=True)
+    (project / "prompts" / "a.md").write_text("Go.\n", encoding="utf-8")
+    (project / "docs").mkdir()
+    (project / "docs" / "f.md").write_text("hi", encoding="utf-8")
+    (project / "rota.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "prompts": "prompts/",
+                "input": "docs/",
+                "output": "dist/",
+                "agents": {"a": {"model": "m/x", "prompt": "a.md"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    caller_cwd = tmp_path / "elsewhere"
+    caller_cwd.mkdir()
+    monkeypatch.chdir(caller_cwd)
+
+    # Pure YAML paths resolve relative to rota.yaml, not caller CWD.
+    net = rota.load(project / "rota.yaml")
+    r1 = net.run(harness=FakeHarness({"a": "ok"}))
+    assert r1.status == "completed"
+    assert (project / "dist" / "f.md").exists()
+
+    # Runtime override resolves relative to caller CWD.
+    r2 = net.run(output="cwd_dist", harness=FakeHarness({"a": "ok"}))
+    assert r2.status == "completed"
+    assert (caller_cwd / "cwd_dist" / "f.md").exists()
+
+
+def test_multiple_from_links_from_same_sender_act_as_alternatives(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "p.md").write_text("x", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "a.md").write_text("a\n", encoding="utf-8")
+    (prompts / "b.md").write_text("b\n", encoding="utf-8")
+
+    n = rota.load(
+        {
+            "agents": {
+                "a": {"model": "m/x", "prompt": "a.md", "to": [{"agent": "b"}]},
+                "b": {
+                    "model": "m/x",
+                    "prompt": "b.md",
+                    "from": [
+                        {"agent": "a", "when": {"contains": "ALPHA"}},
+                        {"agent": "a", "when": {"contains": "BETA"}},
+                    ],
+                },
+            }
+        }
+    )
+    fake = FakeHarness({"a": "signal BETA"})
+    result = n.run(
+        input=str(docs), output=str(tmp_path / "out"), prompts=str(prompts), harness=fake
+    )
+    assert result.status == "completed"
+    assert [c.agent for c in fake.calls] == ["a", "b"]
+
+
+def test_zero_cost_aggregation_preserves_zero_usd():
+    from rota.trace import StepRecord, aggregate
+
+    cost, usage, by_agent = aggregate(
+        [
+            StepRecord(
+                index=0,
+                agent="a",
+                action="session",
+                usage=Usage(input_tokens=10, output_tokens=5, cost_usd=0.0),
+            )
+        ]
+    )
+    assert cost == 0.0
+    assert usage.cost_usd == 0.0
+    assert by_agent == {"a": 0.0}

@@ -6,11 +6,17 @@ All model access goes through here - the engine never imports httpx.
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
+from pathlib import Path
 
 from pydantic import BaseModel
 
 from rota.trace import Usage
+
+
+class HarnessError(RuntimeError):
+    """Base error raised by harness implementations."""
 
 
 class SessionPermissions(BaseModel):
@@ -58,7 +64,18 @@ class Harness(ABC):
         """Ask the constrained decision question; return a value from the vocabulary."""
 
     def validate_models(self, models: list[str], location: str | None = None) -> None:  # noqa: B027
-        """Fail fast (raise) if any model ref cannot be used. Default: accept all.
+        """Fail fast if any model ref cannot be used. Default: accept all."""
 
-        `location` is the run's workspace directory, for harnesses whose model
-        list is location-scoped."""
+    def close(self) -> None:  # noqa: B027
+        """Release any held resources (e.g. HTTP clients). Default: no-op."""
+
+
+def common_parent(paths: list[str]) -> Path:
+    """Common workspace directory enclosing all given input/output paths."""
+    resolved = []
+    for raw in paths:
+        p = Path(raw).resolve()
+        if p.is_file() or (not p.exists() and p.suffix):
+            p = p.parent
+        resolved.append(p)
+    return Path(os.path.commonpath(resolved))

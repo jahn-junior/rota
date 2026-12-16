@@ -98,12 +98,12 @@ def test_minimal_session_live():
         )
         prompts.mkdir()
         (prompts / "editor.md").write_text(
-            "Read {{ input }}/page.md. Rewrite it as a polished paragraph and "
-            "write it to {{ output }}/page.md. Then output exactly: EDITED\n",
+            "Read `page.md` in the input workspace. Rewrite it as a polished paragraph and "
+            "write it to `page.md` in the output workspace. Then output exactly: EDITED\n",
             encoding="utf-8",
         )
         (prompts / "checker.md").write_text(
-            "Read {{ output }}/page.md. Report whether the page is a polished "
+            "Read `page.md` in the output workspace. Report whether the page is a polished "
             "paragraph. Output a short report.\n",
             encoding="utf-8",
         )

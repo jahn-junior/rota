@@ -14,8 +14,7 @@ BASE = "http://testserver"
 
 
 def _create_body(mock, n: int = 0) -> dict:
-    """The parsed body of the nth POST /api/session call, wherever it sits in
-    the recorded call list (the agent-listing GET may precede it)."""
+    """The parsed body of the nth POST /api/session call."""
     import json
 
     bodies = [
@@ -392,3 +391,54 @@ def test_validate_models_rejects_unknown_and_disabled():
     assert "unknown model 'ghost/model'" in str(e.value)
     assert "not enabled" in str(e.value)
     harness.validate_models(["z-ai/glm-5.3"])  # no raise
+
+
+def test_parse_model_ref_rejects_empty_segments():
+    for bad in ("openrouter/", "/glm", "openrouter/glm#"):
+        with pytest.raises(ConfigError):
+            parse_model_ref(bad)
+
+
+@respx.mock
+def test_single_file_permissions_use_exact_relative_paths(tmp_path):
+    in_file = tmp_path / "in.md"
+    in_file.write_text("hi", encoding="utf-8")
+    out_file = tmp_path / "out.md"
+    out_file.write_text("hi", encoding="utf-8")
+
+    harness = rota.OpenCodeHarness(url=BASE)
+    _mock_session_flow(respx)
+    req = SessionRequest(
+        agent="polisher",
+        model="z-ai/glm-5.3",
+        prompt="edit",
+        permissions=SessionPermissions(read=[str(in_file), str(out_file)], write=[str(out_file)]),
+    )
+    harness.run_session(req)
+    body = _create_body(respx)
+    rules = body["permissions"]
+    assert {"action": "read", "resource": "in.md", "effect": "allow"} in rules
+    assert {"action": "read", "resource": "out.md", "effect": "allow"} in rules
+    assert {"action": "edit", "resource": "out.md", "effect": "allow"} in rules
+    assert not any(r["resource"].endswith("/*") for r in rules[:-1])
+    assert rules[-1] == {"action": "*", "resource": "*", "effect": "deny"}
+
+
+@respx.mock
+def test_failure_keeps_session_and_attaches_digest():
+    harness = rota.OpenCodeHarness(url=BASE)
+    _mock_session_flow(respx, finish="error")
+    delete_route = respx.delete(f"{BASE}/api/session/ses_1")
+    with pytest.raises(OpenCodeError, match="kept for inspection.*tool:.*|kept for inspection"):
+        harness.run_session(_session_request())
+    assert delete_route.call_count == 0
+
+
+@respx.mock
+def test_401_fails_without_retry():
+    harness = rota.OpenCodeHarness(url=BASE, retries=2)
+    route = respx.get(f"{BASE}/api/model").mock(return_value=httpx.Response(401))
+    with pytest.raises(OpenCodeError, match="password"):
+        harness.validate_models(["z-ai/glm-5.3"])
+    assert route.call_count == 1
+    harness.close()

@@ -6,10 +6,11 @@ this module only enforces what the file's shape alone can prove.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 class ConfigError(Exception):
@@ -38,8 +39,6 @@ class Condition(BaseModel):
     @field_validator("matches")
     @classmethod
     def _valid_regex(cls, v: str | None) -> str | None:
-        import re
-
         if v is not None:
             try:
                 re.compile(v)
@@ -47,29 +46,17 @@ class Condition(BaseModel):
                 raise ValueError(f"invalid regex: {e}") from e
         return v
 
-    def check_exactly_one(self, where: str) -> list[str]:
-        """Return a list of problems if this condition is not well-formed."""
-        set_keys = [
-            k
+    @model_validator(mode="after")
+    def _exactly_one(self) -> Condition:
+        set_count = sum(
+            getattr(self, k) is not None
             for k in ("contains", "equals", "matches", "not_", "all", "any")
-            if getattr(self, k) is not None
-        ]
-        if len(set_keys) != 1:
-            return [
-                f"{where}: exactly one of contains/equals/matches/not/all/any is required, "
-                f"got {len(set_keys)}"
-            ]
-        return []
-
-    def walk(self):
-        yield self
-        for child in (self.not_,):
-            if child is not None:
-                yield from child.walk()
-        for group in (self.all, self.any):
-            if group:
-                for child in group:
-                    yield from child.walk()
+        )
+        if set_count != 1:
+            raise ValueError(
+                f"exactly one of contains/equals/matches/not/all/any is required, got {set_count}"
+            )
+        return self
 
 
 class Link(BaseModel):
@@ -125,6 +112,13 @@ class RotaProject(BaseModel):
     output: str | None = None
     agents: dict[str, Agent] = Field(default_factory=dict)
 
+    @field_validator("name", "harness", "prompts", "input", "output")
+    @classmethod
+    def _non_empty_if_set(cls, v: str | None) -> str | None:
+        if v is not None and not v.strip():
+            raise ValueError("must be a non-empty string when provided")
+        return v
+
     @field_validator("agents")
     @classmethod
     def _non_empty(cls, v: dict[str, Agent]) -> dict[str, Agent]:
@@ -134,12 +128,7 @@ class RotaProject(BaseModel):
 
 
 def parse_config(data: dict | str | Path) -> RotaProject:
-    """Parse raw YAML (dict, string, or path) into a RotaProject.
-
-    Raises ConfigError with pydantic's located problems on shape errors.
-    """
-    import pydantic
-
+    """Parse raw YAML (dict, string, or path) into a RotaProject."""
     if isinstance(data, Path):
         data = data.read_text(encoding="utf-8")
     if isinstance(data, str):
@@ -151,7 +140,7 @@ def parse_config(data: dict | str | Path) -> RotaProject:
         raise ConfigError("rota.yaml must be a mapping at the top level")
     try:
         return RotaProject.model_validate(data)
-    except pydantic.ValidationError as e:
+    except ValidationError as e:
         problems = []
         for err in e.errors():
             loc = ".".join(str(x) for x in err["loc"]) or "<root>"

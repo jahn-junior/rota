@@ -21,25 +21,25 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--input", help="input path (file or directory)")
     run_p.add_argument("--output", help="output path (file or directory)")
     run_p.add_argument("--prompts", help="directory of prompt files")
-    run_p.add_argument("--harness", help="registered harness name (e.g. opencode, fake)")
+    run_p.add_argument("--harness", help="built-in harness name (e.g. opencode)")
     run_p.add_argument("--max-steps", type=int, help="safety cap on agent executions")
 
     args = parser.parse_args(argv)
 
     import rota
+    from rota.harnesses.base import HarnessError
     from rota.models import ConfigError
 
     try:
         net = rota.load("rota.yaml")
-        kwargs = {
-            "input": args.input,
-            "output": args.output,
-            "prompts": args.prompts,
-            "harness": args.harness,
-            "max_steps": args.max_steps,
-        }
-        result = net.run(**kwargs)
-    except ConfigError as e:
+        result = net.run(
+            input=args.input,
+            output=args.output,
+            prompts=args.prompts,
+            harness=args.harness,
+            max_steps=args.max_steps,
+        )
+    except (ConfigError, HarnessError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 

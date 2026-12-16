@@ -133,14 +133,10 @@ DOC_REFINE = {
 }
 
 PROMPTS = {
-    "surveyor.md": "Read {{ input }}. Output a plan summary.\n",
-    "polisher.md": (
-        "Edit pages under {{ output }}.\n"
-        "{% if context.reviewer %}\nRejected: {{ context.reviewer.reason }}\n{% endif %}\n"
-        "Plan: {{ context.surveyor }}\n"
-    ),
-    "reviewer.md": "Read {{ output }} and {{ input }}. Output a review report.\n",
-    "auditor.md": "Audit {{ output }} against {{ input }}. Output a report.\n",
+    "surveyor.md": "Read the input workspace. Output a plan summary.\n",
+    "polisher.md": "Edit pages in the output workspace according to the plan.\n",
+    "reviewer.md": "Compare output against input. Output a review report.\n",
+    "auditor.md": "Audit output against input. Output a report.\n",
 }
 
 
