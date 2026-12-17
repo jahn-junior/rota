@@ -9,7 +9,7 @@ workspaces contain.
 
 Public surface:
   - rota.load(path_or_dict) -> Network
-  - net.run(input=..., output=..., harness=..., prompts=..., max_steps=...) -> RunResult
+  - net.run(input=..., output=..., harness=..., prompts=...) -> RunResult
   - The step protocol for durable drivers: RunState.begin / next_action / apply
   - Built-in harnesses (rota.harnesses.HARNESSES); Python callers may pass any
     Harness instance directly via run(harness=...)

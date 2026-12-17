@@ -33,7 +33,7 @@ class StepRecord(BaseModel):
 
     index: int
     agent: str | None = None
-    action: Literal["materialize", "session", "decide"]
+    action: Literal["materialize", "session", "decide", "finalize"]
     kind: str | None = None
     text: str | None = None
     decision: str | None = None
@@ -51,7 +51,7 @@ class RunErrorInfo(BaseModel):
 
 class RunResult(BaseModel):
     name: str
-    status: Literal["completed", "failed", "aborted"]
+    status: Literal["completed", "failed"]
     error: RunErrorInfo | None = None
     input: str
     output: str
@@ -97,30 +97,37 @@ def aggregate(trace: list[StepRecord]) -> tuple[float, Usage, dict[str, float]]:
     return cost, usage, by_agent
 
 
+def _read_lines(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+
+
 def diff_trees(input_path: Path, output_path: Path) -> str:
     """Unified diff across two files or directories. Added/removed files are listed."""
     if not output_path.exists():
         return "(no output workspace)\n"
     if input_path.is_file():
-        a = input_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-        b = output_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-        out = list(difflib.unified_diff(a, b, fromfile=str(input_path), tofile=str(output_path)))
+        out = list(
+            difflib.unified_diff(
+                _read_lines(input_path),
+                _read_lines(output_path),
+                fromfile=str(input_path),
+                tofile=str(output_path),
+            )
+        )
         return "".join(out) if out else "(no differences)\n"
 
     in_files = {p.relative_to(input_path) for p in input_path.rglob("*") if p.is_file()}
     out_files = {p.relative_to(output_path) for p in output_path.rglob("*") if p.is_file()}
     sections = []
     for rel in sorted(in_files | out_files):
-        src = input_path / rel
-        dst = output_path / rel
         if rel not in in_files:
             sections.append(f"+++ added: {rel}\n")
             continue
         if rel not in out_files:
             sections.append(f"--- removed: {rel}\n")
             continue
-        a = src.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-        b = dst.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        a = _read_lines(input_path / rel)
+        b = _read_lines(output_path / rel)
         if a == b:
             continue
         sections.append("".join(difflib.unified_diff(a, b, fromfile=str(rel), tofile=str(rel))))

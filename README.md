@@ -90,10 +90,12 @@ print(result.diff())       # input vs output - the deliverable
 ## The model in one page
 
 **Workspace.** `input:` and `output:` are access guardrails, not just paths.
-At run start the output workspace is materialized from the input (a tree copy
-for directories); agents may read under both roots and write only under
-`output:`. Gates get no write tools at all - read-only is enforced
+Each agent activation receives its own independent workspace copy (seeded from
+`input:` for entry agents, from its predecessor, or joined when multiple `from`
+branches converge); agents may read under `input:` and their own copy and write
+only to their own copy. Gates get no write tools at all - read-only is enforced
 structurally by the harness, not by prompt discipline. `input:` stays pristine;
+at run completion the final deliverable is materialized at `output:`.
 `diff input output` at run end is the deliverable; delete `output:` to roll
 back. Rota refuses to overwrite an existing output path.
 
@@ -101,8 +103,8 @@ back. Rota refuses to overwrite an existing output path.
 multi-step) with permissions derived from those guardrails. Prompt files are
 plain text or Markdown with no special template syntax (safe for prompts
 containing code snippets with `{{ }}` or `{% %}`). The engine appends the
-workspace paths (`input` and `output`) and any prior agent context
-automatically when invoking each session.
+workspace paths (`input` and `output`) and prior agent context from agents that
+handled the content prior automatically when invoking each session.
 
 **Gates.** An agent with a `decision:` list is a gate. It runs a read-only
 session that reports findings, then commits a verdict through a constrained
@@ -110,28 +112,31 @@ decision call - the answer must be one of the declared values or the run
 fails closed with a structured error. Gates pass the workspace through
 untouched; only routing changes. Their report is the verdict's reason.
 
-**Wiring.** `from` and `to` are lists of `{agent, when?}` links, mirrored on
-both ends (a `to: X` requires X's `from` to list me, and vice versa - the
-loader validates it). `when` is either a declared decision value of the
-sender (`when: invalid`) or a text predicate against the sender's last
-response: `{contains: ...}`, `{equals: ...}`, `{matches: <regex>}`,
-`{not: ...}`, `{all: [...]}`, `{any: [...]}`. Agents with no `from` are
-entries; agents with no `to` are sinks. A link without `when` always fires.
+**Wiring.** `from` is a list of `{agent}` entries and `to` is a list of
+`{agent, when?}` links, mirrored on both ends (a `to: X` requires X's `from`
+to list me, and vice versa - the loader validates it). `when` is only allowed on
+`to` links and is either a declared decision value of the sender (`when: invalid`)
+or a text predicate against the sender's last response: `{contains: ...}`,
+`{equals: ...}`, `{matches: <regex>}`, `{not: ...}`, `{all: [...]}`,
+`{any: [...]}`. Agents with no `from` are entries; agents with no `to` are
+sinks. A link without `when` always fires.
 
-**Implicit context.** The engine passes each agent's latest contribution
-along automatically - producers contribute their response text, gates
-contribute their decision and reason - and latest-wins bounds cycles. When
-earlier agents have run, the engine attaches a `## Prior agent context`
-section to the prompt so downstream agents (and retried producers after an
-`invalid` gate verdict) see what happened without manual wiring.
+**Implicit context.** Each branch carries its own lineage of prior agent
+contributions - producers contribute their response text, gates contribute their
+decision and reason - and latest-wins bounds cycles within that lineage. When
+upstream agents have handled the content prior, the engine attaches a
+`## Prior agent context` section to the prompt so downstream agents (and retried
+producers after an `invalid` gate verdict) see what happened along that path
+without seeing unrelated branches.
 
 **Execution.** Sequential, deterministic: one action in flight, ready agents
-run in definition order, an agent runs when any of its `from` links fires.
-The run completes when nothing fires. There are no caps in the YAML; the only
-safeguard is the optional programmatic `net.run(max_steps=N)`. Failures are
-statuses, not exceptions: a failed run returns a `RunResult` with a structured
-error (agent, action, cause) and a full trace, and leaves the partial output
-workspace in place.
+run in definition order. When multiple `from` agents feed into an agent, it
+waits until every active upstream `from` branch has finished, then joins their
+workspace edits and prior contexts into one hand-off before running. The run
+completes when nothing remains to run and the final output is materialized.
+Failures are statuses, not exceptions: a failed run returns a `RunResult` with a
+structured error (agent, action, cause) and a full trace, and leaves the partial
+output workspace in place.
 
 **Cost.** Harnesses report per-step usage; OpenCode sessions carry cost and
 token counts natively. `RunResult` exposes `cost`, `usage`, `cost_by_agent`,
@@ -151,11 +156,10 @@ result = net.run(                        # every YAML key has a run() keyword;
     output="dist/",
     harness=rota.OpenCodeHarness(url=None, retries=2),
     prompts="prompts/",
-    max_steps=40,                        # optional cap (default: unlimited)
 )
 
 result.name              # 'doc-refine'
-result.status            # 'completed' | 'failed' | 'aborted'
+result.status            # 'completed' | 'failed'
 result.error             # structured failure, or None
 result.output            # the output workspace path
 result.diff()            # unified diff, input vs output
@@ -238,13 +242,11 @@ prompt files, validation).
 ## CLI
 
 ```
-rota run [--input PATH] [--output PATH] [--prompts DIR]
-         [--harness NAME] [--max-steps N]
+rota run [--input PATH] [--output PATH] [--prompts DIR] [--harness NAME]
 ```
 
 Runs `./rota.yaml`. Flags mirror the `run()` keywords; resolution is flag >
-YAML key > error. Exit codes: `0` completed, `1` failed/aborted, `2` startup
-error.
+YAML key > error. Exit codes: `0` completed, `1` failed, `2` startup error.
 
 ## Layout
 

@@ -108,9 +108,15 @@ def test_no_entry_agents_rejected():
         _load(agents)
 
 
-def test_bad_agent_name_rejected():
-    with pytest.raises(ConfigError, match="identifiers"):
-        _load({"doc-refine": {"model": "m/x", "prompt": "a.md"}})
+def test_hyphenated_agent_names_allowed():
+    net = _load({"doc-refine": {"model": "m/x", "prompt": "a.md"}})
+    assert list(net.agents) == ["doc-refine"]
+
+
+def test_whitespace_or_empty_agent_name_rejected():
+    for bad in ("", " ", "bad name", "bad\nname"):
+        with pytest.raises(ConfigError, match="whitespace"):
+            _load({bad: {"model": "m/x", "prompt": "a.md"}})
 
 
 def test_duplicate_decision_values_rejected():
@@ -145,7 +151,7 @@ def test_string_when_must_be_in_vocabulary():
         _load(agents)
 
 
-def test_from_when_checked_against_sender():
+def test_when_on_from_rejected():
     agents = {
         "gate": {
             "model": "m/x",
@@ -153,9 +159,9 @@ def test_from_when_checked_against_sender():
             "decision": ["valid", "invalid"],
             "to": [{"agent": "b"}],
         },
-        "b": {"model": "m/x", "prompt": "b.md", "from": [{"agent": "gate", "when": "nope"}]},
+        "b": {"model": "m/x", "prompt": "b.md", "from": [{"agent": "gate", "when": "valid"}]},
     }
-    with pytest.raises(ConfigError, match="nope"):
+    with pytest.raises(ConfigError, match="Extra inputs are not permitted"):
         _load(agents)
 
 
@@ -163,12 +169,15 @@ def test_bad_regex_rejected():
     with pytest.raises(ConfigError, match="regex"):
         _load(
             {
-                "a": {"model": "m/x", "prompt": "a.md"},
+                "a": {
+                    "model": "m/x",
+                    "prompt": "a.md",
+                    "to": [{"agent": "b", "when": {"matches": "["}}],
+                },
                 "b": {
                     "model": "m/x",
                     "prompt": "b.md",
-                    "from": [{"agent": "a", "when": {"matches": "["}}],
-                    "to": [{"agent": "a"}],
+                    "from": [{"agent": "a"}],
                 },
             }
         )

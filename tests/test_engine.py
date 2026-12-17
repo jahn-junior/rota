@@ -45,15 +45,21 @@ def test_full_loop_with_rejection_then_approval(net, workspace):
     # 6 agent activations: surveyor, polisher, reviewer, polisher, reviewer, auditor
     kinds = [(r.agent, r.action) for r in result.trace]
     assert kinds == [
-        (None, "materialize"),
+        ("surveyor", "materialize"),
         ("surveyor", "session"),
+        ("polisher", "materialize"),
         ("polisher", "session"),
+        ("reviewer", "materialize"),
         ("reviewer", "session"),
         ("reviewer", "decide"),
+        ("polisher", "materialize"),
         ("polisher", "session"),
+        ("reviewer", "materialize"),
         ("reviewer", "session"),
         ("reviewer", "decide"),
+        ("auditor", "materialize"),
         ("auditor", "session"),
+        (None, "finalize"),
     ]
     assert result.context["reviewer"].decision == "valid"
     assert "all plan items applied" in result.context["reviewer"].reason
@@ -100,7 +106,7 @@ def test_gate_sessions_run_read_only(net, workspace):
     assert all(not r.read_only for r in producer_requests)
 
 
-def test_fail_closed_on_undecleared_decision(net, workspace):
+def test_fail_closed_on_undeclared_decision(net, workspace):
     fake = FakeHarness(
         {
             "surveyor": "plan",
@@ -126,24 +132,6 @@ def test_harness_failure_becomes_status(net, workspace):
     assert result.error.agent == "polisher"
     assert "model exploded" in result.error.cause
     assert (workspace / "dist" / "page.md").exists()  # materialized, partial
-
-
-def test_max_steps_aborts(net, workspace):
-    result = _run(net, workspace, _scripted_fake(), max_steps=3)
-    assert result.status == "aborted"
-    # 3 activations ran: surveyor, polisher, reviewer(->decide)
-    assert len([r for r in result.trace if r.action in ("session", "decide")]) >= 4
-
-
-def test_invalid_max_steps_rejected(net, workspace):
-    with pytest.raises(ConfigError):
-        net.run(
-            input=str(workspace / "docs"),
-            output=str(workspace / "dist"),
-            prompts=str(workspace / "prompts"),
-            harness=FakeHarness(),
-            max_steps=0,
-        )
 
 
 def test_missing_environment_keys_error(net, tmp_path):
@@ -197,6 +185,7 @@ def _normalize_paths(result_json: str, outname: str) -> str:
     can be compared byte-for-byte."""
     data = json.loads(result_json)
     raw = json.dumps(data)
+    raw = raw.replace(f".{outname}.rota-work", ".<OUT>.rota-work")
     raw = raw.replace(f"/{outname}", "/<OUT>")
     data = json.loads(raw)
     return json.dumps(data, sort_keys=True)
@@ -218,17 +207,19 @@ def _drive_step_protocol_from(net, env, fake, state):
     from rota.engine import materialize_workspace
 
     while (action := next_action(net, state)) is not None:
-        if action.kind == "materialize":
+        if action.kind in ("materialize", "finalize"):
             materialize_workspace(action)
-            result = rota.ActionResult(action_id=action.id, kind="materialize")
+            result = rota.ActionResult(action_id=action.id, kind=action.kind)
         elif action.kind == "session":
-            write = [] if action.read_only else [env.output]
+            write = [] if action.read_only else [action.workspace]
             session = fake.run_session(
                 rota.SessionRequest(
                     agent=action.agent,
                     model=action.model,
                     prompt=action.prompt,
-                    permissions=rota.SessionPermissions(read=[env.input, env.output], write=write),
+                    permissions=rota.SessionPermissions(
+                        read=[env.input, action.workspace], write=write
+                    ),
                     read_only=action.read_only,
                 )
             )
@@ -245,7 +236,11 @@ def _drive_step_protocol_from(net, env, fake, state):
                 )
             )
             result = rota.ActionResult(
-                action_id=action.id, kind="decision", decision=decided.decision, usage=decided.usage
+                action_id=action.id,
+                kind="decision",
+                decision=decided.decision,
+                reason=decided.reason,
+                usage=decided.usage,
             )
         state = apply(net, state, result)
     return state.result()
@@ -521,7 +516,7 @@ def test_yaml_paths_resolve_relative_to_yaml_while_overrides_use_cwd(tmp_path, m
     assert (caller_cwd / "cwd_dist" / "f.md").exists()
 
 
-def test_multiple_from_links_from_same_sender_act_as_alternatives(tmp_path):
+def test_multiple_to_links_to_same_target_act_as_alternatives(tmp_path):
     docs = tmp_path / "docs"
     docs.mkdir()
     (docs / "p.md").write_text("x", encoding="utf-8")
@@ -533,14 +528,18 @@ def test_multiple_from_links_from_same_sender_act_as_alternatives(tmp_path):
     n = rota.load(
         {
             "agents": {
-                "a": {"model": "m/x", "prompt": "a.md", "to": [{"agent": "b"}]},
+                "a": {
+                    "model": "m/x",
+                    "prompt": "a.md",
+                    "to": [
+                        {"agent": "b", "when": {"contains": "ALPHA"}},
+                        {"agent": "b", "when": {"contains": "BETA"}},
+                    ],
+                },
                 "b": {
                     "model": "m/x",
                     "prompt": "b.md",
-                    "from": [
-                        {"agent": "a", "when": {"contains": "ALPHA"}},
-                        {"agent": "a", "when": {"contains": "BETA"}},
-                    ],
+                    "from": [{"agent": "a"}],
                 },
             }
         }
@@ -551,6 +550,286 @@ def test_multiple_from_links_from_same_sender_act_as_alternatives(tmp_path):
     )
     assert result.status == "completed"
     assert [c.agent for c in fake.calls] == ["a", "b"]
+
+
+def test_independent_copies_and_lineage_isolation(tmp_path):
+    from pathlib import Path
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "page.md").write_text("base\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("entry", "branch_a", "branch_b"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "entry": {
+                    "model": "m/x",
+                    "prompt": "entry.md",
+                    "to": [{"agent": "branch_a"}, {"agent": "branch_b"}],
+                },
+                "branch_a": {
+                    "model": "m/x",
+                    "prompt": "branch_a.md",
+                    "from": [{"agent": "entry"}],
+                },
+                "branch_b": {
+                    "model": "m/x",
+                    "prompt": "branch_b.md",
+                    "from": [{"agent": "entry"}],
+                },
+            }
+        }
+    )
+
+    seen_in_b: dict[str, object] = {}
+
+    def run_entry(req):
+        ws = Path(req.permissions.write[0])
+        (ws / "plan.md").write_text("from entry\n", encoding="utf-8")
+        return "FROM_ENTRY"
+
+    def run_a(req):
+        ws = Path(req.permissions.write[0])
+        (ws / "a.md").write_text("written by a\n", encoding="utf-8")
+        return "FROM_A"
+
+    def run_b(req):
+        ws = Path(req.permissions.write[0])
+        seen_in_b["prompt"] = req.prompt
+        seen_in_b["has_a_file"] = (ws / "a.md").exists()
+        seen_in_b["has_plan_file"] = (ws / "plan.md").exists()
+        (ws / "b.md").write_text("written by b\n", encoding="utf-8")
+        return "FROM_B"
+
+    fake = FakeHarness({"entry": run_entry, "branch_a": run_a, "branch_b": run_b})
+    out = tmp_path / "dist"
+    result = net.run(input=str(docs), output=str(out), prompts=str(prompts), harness=fake)
+    assert result.status == "completed", result.error
+
+    # branch_b saw entry's workspace & prompt, NOT branch_a's workspace or prompt.
+    assert seen_in_b["has_plan_file"] is True
+    assert seen_in_b["has_a_file"] is False
+    assert "FROM_ENTRY" in seen_in_b["prompt"]
+    assert "FROM_A" not in seen_in_b["prompt"]
+
+    # Final output contains merged files from all terminal branches.
+    assert (out / "plan.md").read_text(encoding="utf-8") == "from entry\n"
+    assert (out / "a.md").read_text(encoding="utf-8") == "written by a\n"
+    assert (out / "b.md").read_text(encoding="utf-8") == "written by b\n"
+
+
+def test_fan_in_waits_for_all_from_agents_and_joins(tmp_path):
+    from pathlib import Path
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "shared.md").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("entry", "fast", "slow1", "slow2", "join"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    # Note: join is defined BEFORE slow2 to verify join still waits for slow2!
+    net = rota.load(
+        {
+            "agents": {
+                "entry": {
+                    "model": "m/x",
+                    "prompt": "entry.md",
+                    "to": [{"agent": "fast"}, {"agent": "slow1"}],
+                },
+                "fast": {
+                    "model": "m/x",
+                    "prompt": "fast.md",
+                    "from": [{"agent": "entry"}],
+                    "to": [{"agent": "join"}],
+                },
+                "slow1": {
+                    "model": "m/x",
+                    "prompt": "slow1.md",
+                    "from": [{"agent": "entry"}],
+                    "to": [{"agent": "slow2"}],
+                },
+                "join": {
+                    "model": "m/x",
+                    "prompt": "join.md",
+                    "from": [{"agent": "fast"}, {"agent": "slow2"}],
+                },
+                "slow2": {
+                    "model": "m/x",
+                    "prompt": "slow2.md",
+                    "from": [{"agent": "slow1"}],
+                    "to": [{"agent": "join"}],
+                },
+            }
+        }
+    )
+
+    join_seen: dict[str, object] = {}
+
+    def on_fast(req):
+        ws = Path(req.permissions.write[0])
+        (ws / "shared.md").write_text("FAST1\nline2\nline3\n", encoding="utf-8")
+        (ws / "fast.txt").write_text("f\n", encoding="utf-8")
+        return "FAST_OUT"
+
+    def on_slow1(req):
+        ws = Path(req.permissions.write[0])
+        (ws / "s1.txt").write_text("s1\n", encoding="utf-8")
+        return "SLOW1_OUT"
+
+    def on_slow2(req):
+        ws = Path(req.permissions.write[0])
+        (ws / "shared.md").write_text("line1\nline2\nSLOW3\n", encoding="utf-8")
+        (ws / "s2.txt").write_text("s2\n", encoding="utf-8")
+        return "SLOW2_OUT"
+
+    def on_join(req):
+        ws = Path(req.permissions.write[0])
+        join_seen["prompt"] = req.prompt
+        join_seen["shared"] = (ws / "shared.md").read_text(encoding="utf-8")
+        join_seen["files"] = sorted(p.name for p in ws.iterdir())
+        return "JOIN_OUT"
+
+    fake = FakeHarness(
+        {
+            "entry": "ENTRY_OUT",
+            "fast": on_fast,
+            "slow1": on_slow1,
+            "slow2": on_slow2,
+            "join": on_join,
+        }
+    )
+    out = tmp_path / "dist"
+    result = net.run(input=str(docs), output=str(out), prompts=str(prompts), harness=fake)
+    assert result.status == "completed", result.error
+
+    ran = [c.agent for c in fake.calls]
+    assert ran == ["entry", "fast", "slow1", "slow2", "join"]
+    assert join_seen["shared"] == "FAST1\nline2\nSLOW3\n"
+    assert join_seen["files"] == ["fast.txt", "s1.txt", "s2.txt", "shared.md"]
+    for token in ("ENTRY_OUT", "FAST_OUT", "SLOW1_OUT", "SLOW2_OUT"):
+        assert token in join_seen["prompt"]
+
+
+def test_fan_in_conflict_fails_cleanly(tmp_path):
+    from pathlib import Path
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "page.md").write_text("original\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("a", "b", "join"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "a": {"model": "m/x", "prompt": "a.md", "to": [{"agent": "join"}]},
+                "b": {"model": "m/x", "prompt": "b.md", "to": [{"agent": "join"}]},
+                "join": {
+                    "model": "m/x",
+                    "prompt": "join.md",
+                    "from": [{"agent": "a"}, {"agent": "b"}],
+                },
+            }
+        }
+    )
+
+    def edit_a(req):
+        (Path(req.permissions.write[0]) / "page.md").write_text("from A\n", encoding="utf-8")
+        return "a"
+
+    def edit_b(req):
+        (Path(req.permissions.write[0]) / "page.md").write_text("from B\n", encoding="utf-8")
+        return "b"
+
+    result = net.run(
+        input=str(docs),
+        output=str(tmp_path / "dist"),
+        prompts=str(prompts),
+        harness=FakeHarness({"a": edit_a, "b": edit_b}),
+    )
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "merge conflict" in result.error.cause
+
+
+def test_conditional_branch_to_shared_sink_does_not_deadlock(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "p.md").write_text("x", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("gate", "branch_a", "branch_b", "sink"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "gate": {
+                    "model": "m/x",
+                    "prompt": "gate.md",
+                    "decision": ["a", "b"],
+                    "to": [
+                        {"agent": "branch_a", "when": "a"},
+                        {"agent": "branch_b", "when": "b"},
+                    ],
+                },
+                "branch_a": {
+                    "model": "m/x",
+                    "prompt": "branch_a.md",
+                    "from": [{"agent": "gate"}],
+                    "to": [{"agent": "sink"}],
+                },
+                "branch_b": {
+                    "model": "m/x",
+                    "prompt": "branch_b.md",
+                    "from": [{"agent": "gate"}],
+                    "to": [{"agent": "sink"}],
+                },
+                "sink": {
+                    "model": "m/x",
+                    "prompt": "sink.md",
+                    "from": [{"agent": "branch_a"}, {"agent": "branch_b"}],
+                },
+            }
+        }
+    )
+    fake = FakeHarness({"gate": {"text": "pick a", "decision": "a"}})
+    result = net.run(
+        input=str(docs), output=str(tmp_path / "dist"), prompts=str(prompts), harness=fake
+    )
+    assert result.status == "completed"
+    ran = [c.agent for c in fake.calls if isinstance(c, rota.SessionRequest)]
+    assert ran == ["gate", "branch_a", "sink"]
+
+
+def test_output_inside_input_rejected(net, workspace):
+    with pytest.raises(ConfigError, match="cannot be inside input"):
+        net.run(
+            input=str(workspace / "docs"),
+            output=str(workspace / "docs" / "dist"),
+            prompts=str(workspace / "prompts"),
+            harness=FakeHarness(),
+        )
+
+
+def test_running_state_result_raises(net, workspace):
+    env = RunEnv.build(
+        net,
+        input=str(workspace / "docs"),
+        output=str(workspace / "dist"),
+        prompts=str(workspace / "prompts"),
+    )
+    state = RunState.begin(net, env)
+    with pytest.raises(ValueError, match="still running"):
+        state.result()
 
 
 def test_zero_cost_aggregation_preserves_zero_usd():

@@ -7,8 +7,8 @@ All model access goes through here - the engine never imports httpx.
 from __future__ import annotations
 
 import os
-from abc import ABC, abstractmethod
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
@@ -52,21 +52,22 @@ class DecisionResult(BaseModel):
     usage: Usage | None = None
 
 
-class Harness(ABC):
+@runtime_checkable
+class Harness(Protocol):
     """Executes model-facing actions. Implement run_session and decide."""
 
-    @abstractmethod
     def run_session(self, request: SessionRequest) -> SessionResult:
         """Run one tool-using agent session inside its guardrails; return its final text."""
+        ...
 
-    @abstractmethod
     def decide(self, request: DecisionRequest) -> DecisionResult:
         """Ask the constrained decision question; return a value from the vocabulary."""
+        ...
 
-    def validate_models(self, models: list[str], location: str | None = None) -> None:  # noqa: B027
+    def validate_models(self, models: list[str], location: str | None = None) -> None:
         """Fail fast if any model ref cannot be used. Default: accept all."""
 
-    def close(self) -> None:  # noqa: B027
+    def close(self) -> None:
         """Release any held resources (e.g. HTTP clients). Default: no-op."""
 
 

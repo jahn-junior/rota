@@ -17,6 +17,7 @@ from rota.harnesses.base import (
     SessionResult,
 )
 from rota.harnesses.opencode import OpenCodeError, OpenCodeHarness
+from rota.models import ConfigError
 
 HARNESSES: dict[str, type[Harness]] = {
     "opencode": OpenCodeHarness,
@@ -27,8 +28,6 @@ def create_harness(name: str) -> Harness:
     try:
         return HARNESSES[name]()
     except KeyError:
-        from rota.models import ConfigError
-
         raise ConfigError(f"unknown harness {name!r}; available: {sorted(HARNESSES)}") from None
 
 

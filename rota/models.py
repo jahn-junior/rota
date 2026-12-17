@@ -58,9 +58,45 @@ class Condition(BaseModel):
             )
         return self
 
+    def evaluate(self, subject: str) -> bool:
+        if self.contains is not None:
+            return self.contains in subject
+        if self.equals is not None:
+            return subject == self.equals
+        if self.matches is not None:
+            return re.search(self.matches, subject) is not None
+        if self.not_ is not None:
+            return not self.not_.evaluate(subject)
+        if self.all is not None:
+            return all(c.evaluate(subject) for c in self.all)
+        if self.any is not None:
+            return any(c.evaluate(subject) for c in self.any)
+        return False
+
+    def __str__(self) -> str:
+        for key in ("contains", "equals", "matches"):
+            val = getattr(self, key)
+            if val is not None:
+                return f"{key}={val!r}"
+        if self.not_ is not None:
+            return f"not({self.not_})"
+        if self.all is not None:
+            return "all(" + ", ".join(str(c) for c in self.all) + ")"
+        if self.any is not None:
+            return "any(" + ", ".join(str(c) for c in self.any) + ")"
+        return ""
+
+
+class FromLink(BaseModel):
+    """One incoming wiring entry: {agent: <name>}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: str
+
 
 class Link(BaseModel):
-    """One wiring entry: {agent: <name>, when: <optional condition>}."""
+    """One outgoing wiring entry: {agent: <name>, when: <optional condition>}."""
 
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -74,7 +110,7 @@ class Agent(BaseModel):
     model: str
     prompt: str
     decision: list[str] | None = None
-    from_: list[Link] = Field(default_factory=list, alias="from")
+    from_: list[FromLink] = Field(default_factory=list, alias="from")
     to: list[Link] = Field(default_factory=list)
 
     @field_validator("model", "prompt")

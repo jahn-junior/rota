@@ -65,12 +65,20 @@ def test_run_config_error_exits_2(tmp_path, monkeypatch, capsys):
     assert "error" in capsys.readouterr().err
 
 
-def test_run_aborted_exits_1(tmp_path, monkeypatch, capsys, fake_harness_name):
-    _setup_project(tmp_path)
+def test_run_failed_exits_1(tmp_path, monkeypatch, capsys):
+    class FailingHarness:
+        def run_session(self, request):
+            raise RuntimeError("boom")
+
+        def decide(self, request):
+            raise NotImplementedError
+
+    _setup_project(tmp_path, harness="failing")
+    monkeypatch.setitem(rota.harnesses.HARNESSES, "failing", FailingHarness)
     monkeypatch.chdir(tmp_path)
-    code = main(["run", "--max-steps", "1"])
+    code = main(["run"])
     assert code == 1
-    assert "aborted" in capsys.readouterr().err
+    assert "failed" in capsys.readouterr().err
 
 
 def test_run_harness_startup_error_exits_2(tmp_path, monkeypatch, capsys):

@@ -67,11 +67,13 @@ def discover_password(explicit: str | None = None) -> str | None:
     env = os.environ.get("OPENCODE_SERVICE_PASSWORD")
     if env:
         return env
-    xdg = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-    candidates = [xdg / "opencode" / "service-prod.json"]
-    fallback = Path.home() / ".config" / "opencode" / "service-prod.json"
-    if fallback != candidates[0]:
-        candidates.append(fallback)
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    candidates = dict.fromkeys(
+        [
+            xdg / "opencode" / "service-prod.json",
+            Path.home() / ".config" / "opencode" / "service-prod.json",
+        ]
+    )
     for candidate in candidates:
         try:
             if candidate.is_file():
@@ -192,7 +194,7 @@ class OpenCodeHarness(Harness):
     @staticmethod
     def _permission_rules(
         request: SessionRequest, location: str
-    ) -> tuple[list[dict], dict[str, list[tuple[str, str]]]]:
+    ) -> tuple[list[dict], dict[str, list[tuple[str | None, str]]]]:
         """Build ordered permission rules (last match wins) and allowed scopes.
 
         Producers read input+output and edit output only; gates are read-only.
@@ -206,20 +208,22 @@ class OpenCodeHarness(Harness):
         )
         loc = str(Path(location).resolve())
 
-        def scopes_for(roots: list[str]) -> list[tuple[str, str]]:
-            scopes = []
+        def scopes_for(roots: list[str]) -> list[tuple[str | None, str]]:
+            scopes: list[tuple[str | None, str]] = []
             for root in roots:
                 if root == loc:
-                    rel = ""
+                    rel: str | None = ""
                 else:
                     try:
                         rel = str(Path(root).relative_to(loc))
                     except ValueError:
-                        rel = ""
+                        rel = None
                 scopes.append((rel, root))
             return scopes
 
-        def rule_prefix(rel: str, abs_root: str) -> str:
+        def rule_prefix(rel: str | None, abs_root: str) -> str:
+            if rel is None:
+                return abs_root
             if not rel:
                 return "*"
             if Path(abs_root).is_file():
@@ -247,10 +251,14 @@ class OpenCodeHarness(Harness):
         return rules, scopes
 
     @staticmethod
-    def _resource_in_scope(resource: str, scopes: list[tuple[str, str]]) -> bool:
+    def _resource_in_scope(resource: str, scopes: list[tuple[str | None, str]]) -> bool:
         """A request resource is grantable when it sits under one of the
         allowed prefixes - location-relative or absolute."""
+        if ".." in Path(resource).parts:
+            return False
         for rel, abs_root in scopes:
+            if rel == "" and not resource.startswith("/"):
+                return True
             if rel and (resource == rel or resource.startswith(rel + "/")):
                 return True
             if abs_root and (resource == abs_root or resource.startswith(abs_root + "/")):
@@ -356,7 +364,7 @@ class OpenCodeHarness(Harness):
             text = _final_assistant_text(messages)
 
             info = self._request("GET", f"/api/session/{session_id}").json()["data"]
-            usage = _usage_from_session(info)
+            usage = _usage_from_data(info) or Usage()
         except Exception as e:
             # Failure forensics: keep the session on the service for inspection
             # (deleting it here would destroy the only transcript) and attach
@@ -441,16 +449,7 @@ class OpenCodeHarness(Harness):
         data = self._request("POST", "/api/experimental/generate/decisions", json=payload).json()[
             "data"
         ]
-
-        usage = None
-        cost = data.get("cost")
-        tokens = data.get("tokens") or {}
-        if cost is not None or tokens:
-            usage = Usage(
-                input_tokens=int(tokens.get("input", 0) or 0),
-                output_tokens=int(tokens.get("output", 0) or 0),
-                cost_usd=cost,
-            )
+        usage = _usage_from_data(data)
 
         for answer in data.get("answers", []):
             if answer.get("name") != "verdict":
@@ -477,28 +476,28 @@ class OpenCodeHarness(Harness):
             "/api/experimental/generate/text",
             json={"model": parse_model_ref(request.model), "prompt": prompt},
         ).json()["data"]
-        raw = (data.get("text") or "").strip()
+        usage = _usage_from_data(data)
+        raw = (data.get("text") or "").strip().strip("`'\".,!?:;").strip()
         for value in request.vocabulary:
             if raw.casefold() == value.casefold():
-                return DecisionResult(decision=value, reason=None)
+                return DecisionResult(decision=value, reason=None, usage=usage)
         raise OpenCodeError(
             f"decision for agent {request.agent!r} came back as {raw!r}, which is not "
             f"in the declared vocabulary {request.vocabulary}"
         )
 
     def validate_models(self, models: list[str], location: str | None = None) -> None:
-        if self._client is None:
-            self._client = self._new_client()
         params = {"location[directory]": location} if location else None
         data = []
         # Cold locations resolve lazily: the first GET can return an empty
         # model list while the service builds the location; it populates on
         # subsequent calls. Poll briefly rather than fail on a cold start.
-        for _ in range(6):
+        for attempt in range(6):
             data = self._request("GET", "/api/model", params=params).json()["data"] or []
             if data or not location:
                 break
-            time.sleep(0.5)
+            if attempt < 5:
+                time.sleep(0.5)
         known = {}
         for m in data:
             known[(m.get("providerID"), m.get("id"))] = m
@@ -518,9 +517,8 @@ class OpenCodeHarness(Harness):
             )
             preview = ", ".join(enabled[:25]) + (" ..." if len(enabled) > 25 else "")
             raise ConfigError(
-                "model validation failed:\n"
-                + "\n".join(f"  - {p}" for p in problems)
-                + f"\n  enabled models include: {preview}"
+                "model validation failed",
+                problems + [f"enabled models include: {preview}"],
             )
 
 
@@ -541,11 +539,14 @@ def _final_assistant_text(messages: list[dict]) -> str:
     raise OpenCodeError("session produced no assistant response")
 
 
-def _usage_from_session(info: dict) -> Usage:
-    tokens = info.get("tokens") or {}
+def _usage_from_data(data: dict) -> Usage | None:
+    cost = data.get("cost")
+    tokens = data.get("tokens") or {}
+    if cost is None and not tokens:
+        return None
     return Usage(
         input_tokens=int(tokens.get("input", 0) or 0),
         output_tokens=int(tokens.get("output", 0) or 0),
         reasoning_tokens=int(tokens.get("reasoning", 0) or 0),
-        cost_usd=info.get("cost"),
+        cost_usd=cost,
     )

@@ -442,3 +442,79 @@ def test_401_fails_without_retry():
         harness.validate_models(["z-ai/glm-5.3"])
     assert route.call_count == 1
     harness.close()
+
+
+def test_resource_in_scope_handles_root_equal_to_location_and_traversal():
+    scopes = [("", "/w"), ("dist", "/w/dist")]
+    assert rota.OpenCodeHarness._resource_in_scope("page.md", scopes)
+    assert rota.OpenCodeHarness._resource_in_scope("sub/page.md", scopes)
+    assert not rota.OpenCodeHarness._resource_in_scope("../secret.md", scopes)
+    assert not rota.OpenCodeHarness._resource_in_scope("/etc/passwd", scopes)
+    assert not rota.OpenCodeHarness._resource_in_scope("dist/../secret.md", scopes)
+
+
+def test_duck_typed_harness_is_not_closed(net, workspace):
+    class DuckHarness:
+        def __init__(self):
+            self.closed = False
+
+        def validate_models(self, models, location=None):
+            pass
+
+        def run_session(self, request):
+            return rota.SessionResult(text="ok")
+
+        def decide(self, request):
+            return rota.DecisionResult(decision=request.vocabulary[0])
+
+        def close(self):
+            self.closed = True
+
+    duck = DuckHarness()
+    result = net.run(
+        input=str(workspace / "docs"),
+        output=str(workspace / "dist"),
+        prompts=str(workspace / "prompts"),
+        harness=duck,
+    )
+    assert result.status == "completed"
+    assert not duck.closed
+
+
+def test_minimal_duck_typed_harness_works(net, workspace):
+    class MinimalDuckHarness:
+        def run_session(self, request):
+            return rota.SessionResult(text="ok")
+
+        def decide(self, request):
+            return rota.DecisionResult(decision=request.vocabulary[0])
+
+    result = net.run(
+        input=str(workspace / "docs"),
+        output=str(workspace / "dist"),
+        prompts=str(workspace / "prompts"),
+        harness=MinimalDuckHarness(),
+    )
+    assert result.status == "completed"
+
+
+@respx.mock
+def test_decide_text_fallback_handles_punctuation_and_backticks():
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/experimental/generate/decisions").mock(
+        return_value=httpx.Response(
+            422,
+            json={"_tag": "UnsupportedModelError", "message": "not a decision model"},
+        )
+    )
+    respx.post(f"{BASE}/api/experimental/generate/text").mock(
+        side_effect=[
+            httpx.Response(200, json={"data": {"text": "valid."}}),
+            httpx.Response(200, json={"data": {"text": "`invalid`"}}),
+        ]
+    )
+    req = DecisionRequest(
+        agent="reviewer", model="prov/beta", report="r", vocabulary=["valid", "invalid"]
+    )
+    assert harness.decide(req).decision == "valid"
+    assert harness.decide(req).decision == "invalid"
