@@ -110,6 +110,9 @@ def _mock_session_flow(respx_mock, *, session_id="ses_1", finish="stop", cost=0.
             },
         )
     )
+    respx_mock.post(f"{BASE}/api/session/{session_id}/interrupt").mock(
+        return_value=httpx.Response(200, json={"interrupted": True})
+    )
     respx_mock.delete(f"{BASE}/api/session/{session_id}").mock(return_value=httpx.Response(204))
 
 
@@ -133,10 +136,13 @@ def test_run_session_happy_path():
     # deny-all floor first (last-match-wins), then location-relative allow patterns
     assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
     allows = rules[1:]
+    assert {"action": "read", "resource": "docs", "effect": "allow"} in allows
     assert {"action": "read", "resource": "docs/*", "effect": "allow"} in allows
+    assert {"action": "read", "resource": "dist", "effect": "allow"} in allows
     assert {"action": "read", "resource": "dist/*", "effect": "allow"} in allows
-    assert {"action": "glob", "resource": "docs/*", "effect": "allow"} in allows
-    assert {"action": "glob", "resource": "dist/*", "effect": "allow"} in allows
+    assert {"action": "glob", "resource": "*", "effect": "allow"} in allows
+    assert {"action": "grep", "resource": "*", "effect": "allow"} in allows
+    assert {"action": "edit", "resource": "dist", "effect": "allow"} in allows
     assert {"action": "edit", "resource": "dist/*", "effect": "allow"} in allows
 
     prompt = next(
@@ -157,7 +163,8 @@ def test_run_session_read_only_gate_gets_no_edit_allow():
     assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
     assert not any(r["action"] == "edit" and r["effect"] == "allow" for r in rules)
     assert any(r["action"] == "read" and r["effect"] == "allow" for r in rules[1:])
-    assert any(r["action"] == "glob" and r["effect"] == "allow" for r in rules[1:])
+    assert {"action": "glob", "resource": "*", "effect": "allow"} in rules[1:]
+    assert {"action": "grep", "resource": "*", "effect": "allow"} in rules[1:]
 
 
 @respx.mock
@@ -824,3 +831,108 @@ def test_concurrent_opencode_sessions(tmp_path):
     )
     assert result.status == "completed", result.error
     assert result.cost == pytest.approx(0.02)
+
+
+def test_final_assistant_text_returns_newest_message():
+    from rota.harnesses.opencode import _final_assistant_text
+
+    # Un-timestamped newest-first response (matches OpenCode default order=desc)
+    newest_first = [
+        {"type": "assistant", "content": [{"type": "text", "text": "FINAL_REPORT"}]},
+        {"type": "assistant", "content": [{"type": "text", "text": "Let me read the files."}]},
+        {"type": "user", "text": "Review the directory."},
+    ]
+    assert _final_assistant_text(newest_first) == "FINAL_REPORT"
+
+    # Timestamped response in chronological (asc) order still picks newest
+    oldest_first_timed = [
+        {"type": "user", "time": {"created": 100}, "text": "Review"},
+        {
+            "type": "assistant",
+            "time": {"created": 200},
+            "content": [{"type": "text", "text": "OPENING_NARRATION"}],
+        },
+        {
+            "type": "assistant",
+            "time": {"created": 300},
+            "content": [{"type": "text", "text": "FINAL_REPORT"}],
+        },
+    ]
+    assert _final_assistant_text(oldest_first_timed) == "FINAL_REPORT"
+
+
+@respx.mock
+def test_session_digest_summarizes_newest_5_messages():
+    harness = rota.OpenCodeHarness(url=BASE)
+    newest_first = [
+        {
+            "type": "assistant",
+            "time": {"created": 700},
+            "content": [{"type": "text", "text": "M7"}],
+        },
+        {
+            "type": "assistant",
+            "time": {"created": 600},
+            "content": [{"type": "text", "text": "M6"}],
+        },
+        {
+            "type": "assistant",
+            "time": {"created": 500},
+            "content": [{"type": "text", "text": "M5"}],
+        },
+        {
+            "type": "assistant",
+            "time": {"created": 400},
+            "content": [{"type": "text", "text": "M4"}],
+        },
+        {
+            "type": "assistant",
+            "time": {"created": 300},
+            "content": [{"type": "text", "text": "M3"}],
+        },
+        {
+            "type": "assistant",
+            "time": {"created": 200},
+            "content": [{"type": "text", "text": "OLD2"}],
+        },
+        {"type": "user", "time": {"created": 100}, "text": "OLD1_USER"},
+    ]
+    respx.get(f"{BASE}/api/session/ses_1/message").mock(
+        return_value=httpx.Response(200, json={"data": newest_first})
+    )
+    digest = harness._session_digest("ses_1")
+    for token in ("M3", "M4", "M5", "M6", "M7"):
+        assert token in digest
+    assert "OLD1_USER" not in digest
+    assert "OLD2" not in digest
+
+
+@respx.mock
+def test_failure_interrupts_and_keeps_session_with_newest_digest():
+    harness = rota.OpenCodeHarness(url=BASE, timeout=0.2)
+    _mock_session_flow(respx)
+    respx.route(method="GET", url=f"{BASE}/api/session/ses_1/permission").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "pr_1",
+                        "sessionID": "ses_1",
+                        "action": "shell",
+                        "resources": ["ls"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.route(method="POST", url__regex=r".*/api/session/ses_1/permission/.*/reply").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    interrupt_route = respx.post(f"{BASE}/api/session/ses_1/interrupt")
+    delete_route = respx.delete(f"{BASE}/api/session/ses_1")
+
+    with pytest.raises(OpenCodeError, match="kept for inspection"):
+        harness.run_session(_session_request())
+    assert interrupt_route.call_count == 1
+    assert delete_route.call_count == 0

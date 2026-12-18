@@ -261,30 +261,42 @@ class OpenCodeHarness(Harness):
                 scopes.append((rel, root))
             return scopes
 
-        def rule_prefix(rel: str | None, abs_root: str) -> str:
+        def add_path_rules(action: str, rel: str | None, abs_root: str) -> None:
             if rel is None:
-                return abs_root
-            if not rel:
-                return "*"
-            if Path(abs_root).is_file():
-                return rel
-            return f"{rel}/*"
+                rules.append({"action": action, "resource": abs_root, "effect": "allow"})
+                if not Path(abs_root).is_file():
+                    rules.append({"action": action, "resource": f"{abs_root}/*", "effect": "allow"})
+                    rules.append(
+                        {
+                            "action": "external_directory",
+                            "resource": f"{abs_root}/*",
+                            "effect": "allow",
+                        }
+                    )
+            elif not rel:
+                rules.append({"action": action, "resource": "*", "effect": "allow"})
+            elif Path(abs_root).is_file():
+                rules.append({"action": action, "resource": rel, "effect": "allow"})
+            else:
+                rules.append({"action": action, "resource": rel, "effect": "allow"})
+                rules.append({"action": action, "resource": f"{rel}/*", "effect": "allow"})
 
         read_scopes = scopes_for(read)
         write_scopes = scopes_for(write)
 
+        # OpenCode evaluates glob patterns and grep regexes (not paths) as their
+        # permission resources, while external_directory stays denied by the
+        # catch-all floor and read/edit remain strictly path-scoped.
         rules: list[dict] = [{"action": "*", "resource": "*", "effect": "deny"}]
         for rel, abs_root in read_scopes:
-            prefix = rule_prefix(rel, abs_root)
-            rules.append({"action": "read", "resource": prefix, "effect": "allow"})
-            rules.append({"action": "glob", "resource": prefix, "effect": "allow"})
+            add_path_rules("read", rel, abs_root)
+        rules.append({"action": "glob", "resource": "*", "effect": "allow"})
+        rules.append({"action": "grep", "resource": "*", "effect": "allow"})
         for rel, abs_root in write_scopes:
-            prefix = rule_prefix(rel, abs_root)
-            rules.append({"action": "edit", "resource": prefix, "effect": "allow"})
+            add_path_rules("edit", rel, abs_root)
 
         scopes = {
             "read": read_scopes,
-            "glob": read_scopes,
             "edit": write_scopes,
         }
         return rules, scopes
@@ -399,15 +411,19 @@ class OpenCodeHarness(Harness):
             )
             self._run_to_completion(session_id, scopes)
 
-            messages = self._request("GET", f"/api/session/{session_id}/message").json()["data"]
+            messages = self._request(
+                "GET",
+                f"/api/session/{session_id}/message",
+                params={"order": "desc"},
+            ).json()["data"]
             text = _final_assistant_text(messages)
 
             info = self._request("GET", f"/api/session/{session_id}").json()["data"]
             usage = _usage_from_data(info) or Usage()
         except Exception as e:
-            # Failure forensics: keep the session on the service for inspection
-            # (deleting it here would destroy the only transcript) and attach
-            # a digest of its recent activity to the error.
+            # Stop the server-side session so it quits burning tokens and writing
+            # to the workspace, while keeping the session record for forensics.
+            self._interrupt_session(session_id)
             digest = self._session_digest(session_id)
             suffix = f"; session {session_id} kept for inspection"
             if digest:
@@ -420,13 +436,30 @@ class OpenCodeHarness(Harness):
             pass  # cleanup must never mask a successful result
         return SessionResult(text=text, usage=usage)
 
+    def _interrupt_session(self, session_id: str) -> None:
+        """Best-effort interrupt on failure so a kept session stops executing."""
+        try:
+            self._request(
+                "POST",
+                f"/api/session/{session_id}/interrupt",
+                retries=0,
+                timeout=httpx.Timeout(5.0),
+            )
+        except Exception:
+            return
+        try:
+            self._wait_step(session_id, 2.0)
+        except Exception:
+            pass
+
     def _session_digest(self, session_id: str) -> str:
-        """Compact digest of recent messages for failure errors; never raises."""
+        """Compact digest of the 5 newest messages for failure errors; never raises."""
         try:
             messages = (
                 self._request(
                     "GET",
                     f"/api/session/{session_id}/message",
+                    params={"order": "desc"},
                     retries=0,
                     timeout=httpx.Timeout(5.0),
                 )
@@ -436,7 +469,7 @@ class OpenCodeHarness(Harness):
         except Exception:
             return ""
         parts = []
-        for message in messages[-5:]:
+        for message in reversed(_newest_first(messages)[:5]):
             kind = message.get("type")
             if kind == "assistant":
                 content = message.get("content", [])
@@ -633,8 +666,29 @@ class OpenCodeHarness(Harness):
             )
 
 
+def _newest_first(messages: list[dict]) -> list[dict]:
+    """Return messages ordered newest-first.
+
+    OpenCode returns messages newest-first with `order=desc`. When `time.created`
+    timestamps are present, sort explicitly descending so either input order
+    works; otherwise preserve newest-first array order.
+    """
+    if any(isinstance((m.get("time") or {}).get("created"), (int, float)) for m in messages):
+        return [
+            m
+            for _, m in sorted(
+                enumerate(messages),
+                key=lambda item: (
+                    -float((item[1].get("time") or {}).get("created", 0)),
+                    item[0],
+                ),
+            )
+        ]
+    return list(messages)
+
+
 def _final_assistant_text(messages: list[dict]) -> str:
-    for message in reversed(messages):
+    for message in _newest_first(messages):
         if message.get("type") != "assistant":
             continue
         parts = [

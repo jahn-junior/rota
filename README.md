@@ -203,13 +203,13 @@ model access.
     never carry verdict instructions.
   - **Deny-all permission ruleset**: every session's rules begin with
     `{"action": "*", "resource": "*", "effect": "deny"}` before the
-    workspace-shaped allows (reads/globs in input and output, edits in
-    output). Because OpenCode evaluates rules last-match-wins, the catch-all
-    deny acts as the floor and anything not explicitly granted - shell,
-    automations, session management, MCP, code mode - falls through to deny:
-    never an unanswered `ask`, and never the default allow-everything policy.
-    (OpenCode V2 has no per-agent tool allowlist, so the deny-first ruleset
-    is the structural control.)
+    workspace-shaped allows (`read` on input and output, `glob`/`grep` for
+    workspace discovery, `edit` on output only). Because OpenCode evaluates
+    rules last-match-wins, the catch-all deny acts as the floor and anything
+    not explicitly granted - shell, automations, session management, MCP, code
+    mode - falls through to deny: never an unanswered `ask`, and never the
+    default allow-everything policy. (OpenCode V2 has no per-agent tool
+    allowlist, so the deny-first ruleset is the structural control.)
   - **Headless permission answering**: OpenCode sessions pause when a tool use
     resolves to `ask`, and a paused session waits for a client - rota is the
     client. During a run it answers every pending request itself: grant only
