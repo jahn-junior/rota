@@ -201,14 +201,15 @@ model access.
     `UnsupportedModelError` (cached per model). Either way, the answer is
     validated against the declared vocabulary fail-closed, and gate prompt files
     never carry verdict instructions.
-  - **Deny-all permission ruleset**: every session's rules end with
-    `{"action": "*", "resource": "*", "effect": "deny"}` after the
+  - **Deny-all permission ruleset**: every session's rules begin with
+    `{"action": "*", "resource": "*", "effect": "deny"}` before the
     workspace-shaped allows (reads/globs in input and output, edits in
-    output). Anything not explicitly granted - shell, automations, session
-    management, MCP, code mode - is denied outright: never an unanswered `ask`,
-    and never the default allow-everything policy. (OpenCode V2 has no
-    per-agent tool allowlist, so the deny-all ruleset is the structural
-    control.)
+    output). Because OpenCode evaluates rules last-match-wins, the catch-all
+    deny acts as the floor and anything not explicitly granted - shell,
+    automations, session management, MCP, code mode - falls through to deny:
+    never an unanswered `ask`, and never the default allow-everything policy.
+    (OpenCode V2 has no per-agent tool allowlist, so the deny-first ruleset
+    is the structural control.)
   - **Headless permission answering**: OpenCode sessions pause when a tool use
     resolves to `ask`, and a paused session waits for a client - rota is the
     client. During a run it answers every pending request itself: grant only

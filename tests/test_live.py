@@ -117,6 +117,7 @@ def test_minimal_session_live():
         )
         assert result.status == "completed", result.error
         assert (out / "page.md").exists()
+        assert (out / "page.md").read_text(encoding="utf-8") != "# Page\n\nThe quick brown fox.\n"
         assert result.context["checker"].decision in ("valid", "invalid")
     finally:
         for p in (docs, out, prompts):

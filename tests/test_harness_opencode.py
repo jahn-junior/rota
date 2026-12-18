@@ -130,13 +130,14 @@ def test_run_session_happy_path():
     assert body["location"] == {"directory": "/w"}
     assert "agent" not in body  # sessions run as the default agent
     rules = body["permissions"]
-    # location-relative allow patterns (session location = common parent /w)
-    assert {"action": "read", "resource": "docs/*", "effect": "allow"} in rules
-    assert {"action": "read", "resource": "dist/*", "effect": "allow"} in rules
-    assert {"action": "glob", "resource": "docs/*", "effect": "allow"} in rules
-    assert {"action": "edit", "resource": "dist/*", "effect": "allow"} in rules
-    # terminal deny-all: anything not granted above is denied, never asked
-    assert rules[-1] == {"action": "*", "resource": "*", "effect": "deny"}
+    # deny-all floor first (last-match-wins), then location-relative allow patterns
+    assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
+    allows = rules[1:]
+    assert {"action": "read", "resource": "docs/*", "effect": "allow"} in allows
+    assert {"action": "read", "resource": "dist/*", "effect": "allow"} in allows
+    assert {"action": "glob", "resource": "docs/*", "effect": "allow"} in allows
+    assert {"action": "glob", "resource": "dist/*", "effect": "allow"} in allows
+    assert {"action": "edit", "resource": "dist/*", "effect": "allow"} in allows
 
     prompt = next(
         c.request
@@ -153,8 +154,10 @@ def test_run_session_read_only_gate_gets_no_edit_allow():
     harness.run_session(_session_request(read_only=True))
     body = _create_body(respx)
     rules = body["permissions"]
+    assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
     assert not any(r["action"] == "edit" and r["effect"] == "allow" for r in rules)
-    assert rules[-1] == {"action": "*", "resource": "*", "effect": "deny"}
+    assert any(r["action"] == "read" and r["effect"] == "allow" for r in rules[1:])
+    assert any(r["action"] == "glob" and r["effect"] == "allow" for r in rules[1:])
 
 
 @respx.mock
@@ -417,11 +420,12 @@ def test_single_file_permissions_use_exact_relative_paths(tmp_path):
     harness.run_session(req)
     body = _create_body(respx)
     rules = body["permissions"]
-    assert {"action": "read", "resource": "in.md", "effect": "allow"} in rules
-    assert {"action": "read", "resource": "out.md", "effect": "allow"} in rules
-    assert {"action": "edit", "resource": "out.md", "effect": "allow"} in rules
-    assert not any(r["resource"].endswith("/*") for r in rules[:-1])
-    assert rules[-1] == {"action": "*", "resource": "*", "effect": "deny"}
+    assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
+    allows = rules[1:]
+    assert {"action": "read", "resource": "in.md", "effect": "allow"} in allows
+    assert {"action": "read", "resource": "out.md", "effect": "allow"} in allows
+    assert {"action": "edit", "resource": "out.md", "effect": "allow"} in allows
+    assert not any(r["resource"].endswith("/*") for r in allows)
 
 
 @respx.mock

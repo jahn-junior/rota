@@ -235,10 +235,12 @@ class OpenCodeHarness(Harness):
     ) -> tuple[list[dict], dict[str, list[tuple[str | None, str]]]]:
         """Build ordered permission rules (last match wins) and allowed scopes.
 
-        Producers read input+output and edit output only; gates are read-only.
-        Internal resources match location-relative; a single file uses its exact
-        relative path, while a directory uses `<rel>/*`. A terminal deny-all
-        ensures unlisted actions are denied rather than asked or silently allowed.
+        Rules begin with a catch-all deny floor, followed by workspace-shaped
+        allows: producers read input+output and edit output only; gates are
+        read-only. Internal resources match location-relative; a single file
+        uses its exact relative path, while a directory uses `<rel>/*`. Unlisted
+        actions fall through to the initial deny floor instead of asking or
+        silently allowing.
         """
         read = [str(Path(r).resolve()) for r in request.permissions.read]
         write = (
@@ -271,7 +273,7 @@ class OpenCodeHarness(Harness):
         read_scopes = scopes_for(read)
         write_scopes = scopes_for(write)
 
-        rules: list[dict] = []
+        rules: list[dict] = [{"action": "*", "resource": "*", "effect": "deny"}]
         for rel, abs_root in read_scopes:
             prefix = rule_prefix(rel, abs_root)
             rules.append({"action": "read", "resource": prefix, "effect": "allow"})
@@ -279,7 +281,6 @@ class OpenCodeHarness(Harness):
         for rel, abs_root in write_scopes:
             prefix = rule_prefix(rel, abs_root)
             rules.append({"action": "edit", "resource": prefix, "effect": "allow"})
-        rules.append({"action": "*", "resource": "*", "effect": "deny"})
 
         scopes = {
             "read": read_scopes,
