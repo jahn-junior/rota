@@ -56,6 +56,7 @@ def test_decide_live():
                 "items are applied and links resolve."
             ),
             vocabulary=["valid", "invalid"],
+            location=str(Path.cwd()),
         )
     )
     assert result.decision in ("valid", "invalid")

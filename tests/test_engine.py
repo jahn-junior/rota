@@ -6,7 +6,8 @@ import json
 
 import pytest
 import rota
-from rota.engine import RunEnv, RunState, apply, next_action
+from rota.engine import RunEnv, RunState, apply, next_action, next_actions
+from rota.harnesses.base import common_parent
 from rota.models import ConfigError
 from rota.trace import Usage
 
@@ -233,6 +234,7 @@ def _drive_step_protocol_from(net, env, fake, state):
                     model=action.model,
                     report=action.report,
                     vocabulary=action.vocabulary,
+                    location=str(common_parent([env.input, env.output])),
                 )
             )
             result = rota.ActionResult(
@@ -708,7 +710,7 @@ def test_fan_in_waits_for_all_from_agents_and_joins(tmp_path):
     result = net.run(input=str(docs), output=str(out), prompts=str(prompts), harness=fake)
     assert result.status == "completed", result.error
 
-    ran = [c.agent for c in fake.calls]
+    ran = [r.agent for r in result.trace if r.action == "session"]
     assert ran == ["entry", "fast", "slow1", "slow2", "join"]
     assert join_seen["shared"] == "FAST1\nline2\nSLOW3\n"
     assert join_seen["files"] == ["fast.txt", "s1.txt", "s2.txt", "shared.md"]
@@ -848,3 +850,221 @@ def test_zero_cost_aggregation_preserves_zero_usd():
     assert cost == 0.0
     assert usage.cost_usd == 0.0
     assert by_agent == {"a": 0.0}
+
+
+def test_independent_branches_actually_execute_in_parallel(tmp_path):
+    """A 2-party barrier inside two independent branches would deadlock if
+    they ran sequentially; succeeding proves true concurrent execution."""
+    import threading
+    from pathlib import Path
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "shared.md").write_text("top\nmiddle\nbottom\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("a", "b", "join"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "a": {"model": "m/x", "prompt": "a.md", "to": [{"agent": "join"}]},
+                "b": {"model": "m/x", "prompt": "b.md", "to": [{"agent": "join"}]},
+                "join": {
+                    "model": "m/x",
+                    "prompt": "join.md",
+                    "from": [{"agent": "a"}, {"agent": "b"}],
+                },
+            }
+        }
+    )
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def on_a(req):
+        barrier.wait()
+        ws = Path(req.permissions.write[0])
+        (ws / "shared.md").write_text("TOP_A\nmiddle\nbottom\n", encoding="utf-8")
+        (ws / "only_a.md").write_text("from a\n", encoding="utf-8")
+        return "A_DONE"
+
+    def on_b(req):
+        barrier.wait()
+        ws = Path(req.permissions.write[0])
+        (ws / "shared.md").write_text("top\nmiddle\nBOTTOM_B\n", encoding="utf-8")
+        (ws / "only_b.md").write_text("from b\n", encoding="utf-8")
+        return "B_DONE"
+
+    join_saw = {}
+
+    def on_join(req):
+        ws = Path(req.permissions.write[0])
+        join_saw["shared"] = (ws / "shared.md").read_text(encoding="utf-8")
+        join_saw["files"] = sorted(p.name for p in ws.iterdir())
+        return "JOIN_DONE"
+
+    out = tmp_path / "dist"
+    result = net.run(
+        input=str(docs),
+        output=str(out),
+        prompts=str(prompts),
+        harness=FakeHarness({"a": on_a, "b": on_b, "join": on_join}),
+    )
+    assert result.status == "completed", result.error
+    assert join_saw["shared"] == "TOP_A\nmiddle\nBOTTOM_B\n"
+    assert join_saw["files"] == ["only_a.md", "only_b.md", "shared.md"]
+    assert (out / "shared.md").read_text(encoding="utf-8") == "TOP_A\nmiddle\nBOTTOM_B\n"
+
+
+def test_out_of_order_apply_via_next_actions(tmp_path):
+    from pathlib import Path
+
+    from rota.engine import materialize_workspace
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "f.md").write_text("base\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("a", "b", "join"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "a": {"model": "m/x", "prompt": "a.md", "to": [{"agent": "join"}]},
+                "b": {"model": "m/x", "prompt": "b.md", "to": [{"agent": "join"}]},
+                "join": {
+                    "model": "m/x",
+                    "prompt": "join.md",
+                    "from": [{"agent": "a"}, {"agent": "b"}],
+                },
+            }
+        }
+    )
+    out = tmp_path / "dist"
+    env = RunEnv.build(net, input=str(docs), output=str(out), prompts=str(prompts))
+    state = RunState.begin(net, env)
+
+    # Wave 1: materialize a and b, apply b BEFORE a.
+    batch1 = next_actions(net, state)
+    assert [a.agent for a in batch1] == ["a", "b"]
+    for act in batch1:
+        materialize_workspace(act)
+    state = apply(net, state, rota.ActionResult(action_id=batch1[1].id, kind="materialize"))
+    # a's outstanding materialize ID must remain unchanged while b advances to session.
+    batch_mid = next_actions(net, state)
+    assert any(act.id == batch1[0].id and act.kind == "materialize" for act in batch_mid)
+    assert any(act.agent == "b" and act.kind == "session" for act in batch_mid)
+
+    state = apply(net, state, rota.ActionResult(action_id=batch1[0].id, kind="materialize"))
+
+    # Finish sessions out-of-order too (b before a).
+    sessions = {a.agent: a for a in next_actions(net, state)}
+    (Path(sessions["a"].workspace) / "a.txt").write_text("a\n", encoding="utf-8")
+    (Path(sessions["b"].workspace) / "b.txt").write_text("b\n", encoding="utf-8")
+    state = apply(
+        net, state, rota.ActionResult(action_id=sessions["b"].id, kind="session", text="B")
+    )
+    # join must STILL wait for a!
+    assert [a.agent for a in next_actions(net, state)] == ["a"]
+    state = apply(
+        net, state, rota.ActionResult(action_id=sessions["a"].id, kind="session", text="A")
+    )
+
+    # Now join runs and merges both!
+    join_mat = next_actions(net, state)
+    assert len(join_mat) == 1 and join_mat[0].agent == "join" and join_mat[0].kind == "materialize"
+    materialize_workspace(join_mat[0])
+    state = apply(net, state, rota.ActionResult(action_id=join_mat[0].id, kind="materialize"))
+    join_sess = next_actions(net, state)[0]
+    assert (Path(join_sess.workspace) / "a.txt").exists()
+    assert (Path(join_sess.workspace) / "b.txt").exists()
+
+
+def test_cycle_with_multi_sender_handoff_orders_upstream_before_downstream(tmp_path):
+    """sd-proto shape: validator rejects to both translator and culler, while
+    translator -> culler. translator must run before culler (not in parallel)."""
+    from pathlib import Path
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "doc.md").write_text("raw\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("surveyor", "translator", "culler", "validator"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "surveyor": {
+                    "model": "m/x",
+                    "prompt": "surveyor.md",
+                    "decision": ["surveyed"],
+                    "to": [{"agent": "translator", "when": "surveyed"}],
+                },
+                "translator": {
+                    "model": "m/x",
+                    "prompt": "translator.md",
+                    "from": [{"agent": "surveyor"}, {"agent": "validator"}],
+                    "to": [{"agent": "culler"}],
+                },
+                "culler": {
+                    "model": "m/x",
+                    "prompt": "culler.md",
+                    "from": [{"agent": "translator"}, {"agent": "validator"}],
+                    "to": [{"agent": "validator"}],
+                },
+                "validator": {
+                    "model": "m/x",
+                    "prompt": "validator.md",
+                    "decision": ["valid", "invalid"],
+                    "from": [{"agent": "culler"}],
+                    "to": [
+                        {"agent": "translator", "when": "invalid"},
+                        {"agent": "culler", "when": "invalid"},
+                    ],
+                },
+            }
+        }
+    )
+
+    def on_translator(req):
+        p = Path(req.permissions.write[0]) / "doc.md"
+        p.write_text(p.read_text(encoding="utf-8") + "translated\n", encoding="utf-8")
+        return "translated"
+
+    def on_culler(req):
+        p = Path(req.permissions.write[0]) / "doc.md"
+        p.write_text(p.read_text(encoding="utf-8") + "culled\n", encoding="utf-8")
+        return "culled"
+
+    fake = FakeHarness(
+        {
+            "surveyor": {"text": "survey", "decision": "surveyed"},
+            "translator": on_translator,
+            "culler": on_culler,
+            "validator": [
+                {"text": "needs another pass", "decision": "invalid"},
+                {"text": "looks good", "decision": "valid"},
+            ],
+        }
+    )
+    out = tmp_path / "dist"
+    result = net.run(input=str(docs), output=str(out), prompts=str(prompts), harness=fake)
+    assert result.status == "completed", result.error
+    ran = [r.agent for r in result.trace if r.action == "session"]
+    assert ran == [
+        "surveyor",
+        "translator",
+        "culler",
+        "validator",
+        "translator",
+        "culler",
+        "validator",
+    ]
+    assert (out / "doc.md").read_text(encoding="utf-8") == (
+        "raw\ntranslated\nculled\ntranslated\nculled\n"
+    )

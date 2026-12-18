@@ -7,16 +7,18 @@ from __future__ import annotations
 
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rota.engine import (
+    Action,
     ActionResult,
     RunEnv,
     RunState,
     apply,
     copy_workspace,
     materialize_workspace,
-    next_action,
+    next_actions,
 )
 from rota.harnesses import create_harness
 from rota.harnesses.base import (
@@ -101,66 +103,81 @@ class Network:
             active_harness = harness
             owned_harness = False
 
+        location = str(common_parent([env.input, env.output]))
+
+        def execute_action(action: Action) -> ActionResult:
+            started = time.monotonic()
+            try:
+                if action.kind in ("materialize", "finalize"):
+                    materialize_workspace(action)
+                    result = ActionResult(action_id=action.id, kind=action.kind)
+                elif action.kind == "session":
+                    assert action.agent is not None
+                    assert action.model is not None
+                    assert action.prompt is not None
+                    assert action.workspace is not None
+                    write = [] if action.read_only else [action.workspace]
+                    session = active_harness.run_session(
+                        SessionRequest(
+                            agent=action.agent,
+                            model=action.model,
+                            prompt=action.prompt,
+                            permissions=SessionPermissions(
+                                read=[env.input, action.workspace], write=write
+                            ),
+                            read_only=action.read_only,
+                        )
+                    )
+                    result = ActionResult(
+                        action_id=action.id,
+                        kind="session",
+                        text=session.text,
+                        usage=session.usage,
+                    )
+                else:
+                    assert action.agent is not None
+                    assert action.model is not None
+                    assert action.report is not None
+                    decided = active_harness.decide(
+                        DecisionRequest(
+                            agent=action.agent,
+                            model=action.model,
+                            report=action.report,
+                            vocabulary=action.vocabulary,
+                            location=location,
+                        )
+                    )
+                    result = ActionResult(
+                        action_id=action.id,
+                        kind="decision",
+                        decision=decided.decision,
+                        reason=decided.reason,
+                        usage=decided.usage,
+                    )
+            except Exception as e:  # noqa: BLE001 - failures become statuses
+                failure = ActionResult.failure(action.id, f"{type(e).__name__}: {e}")
+                failure.duration_ms = (time.monotonic() - started) * 1000
+                return failure
+            result.duration_ms = (time.monotonic() - started) * 1000
+            return result
+
         try:
             if validate_models := getattr(active_harness, "validate_models", None):
-                validate_models(self.models(), location=str(common_parent([env.input, env.output])))
+                validate_models(self.models(), location=location)
 
             state = RunState.begin(self, env)
-            while (action := next_action(self, state)) is not None:
-                started = time.monotonic()
-                try:
-                    if action.kind in ("materialize", "finalize"):
-                        materialize_workspace(action)
-                        result = ActionResult(action_id=action.id, kind=action.kind)
-                    elif action.kind == "session":
-                        assert action.agent is not None
-                        assert action.model is not None
-                        assert action.prompt is not None
-                        assert action.workspace is not None
-                        write = [] if action.read_only else [action.workspace]
-                        session = active_harness.run_session(
-                            SessionRequest(
-                                agent=action.agent,
-                                model=action.model,
-                                prompt=action.prompt,
-                                permissions=SessionPermissions(
-                                    read=[env.input, action.workspace], write=write
-                                ),
-                                read_only=action.read_only,
-                            )
-                        )
-                        result = ActionResult(
-                            action_id=action.id,
-                            kind="session",
-                            text=session.text,
-                            usage=session.usage,
-                        )
-                    else:
-                        assert action.agent is not None
-                        assert action.model is not None
-                        assert action.report is not None
-                        decided = active_harness.decide(
-                            DecisionRequest(
-                                agent=action.agent,
-                                model=action.model,
-                                report=action.report,
-                                vocabulary=action.vocabulary,
-                            )
-                        )
-                        result = ActionResult(
-                            action_id=action.id,
-                            kind="decision",
-                            decision=decided.decision,
-                            reason=decided.reason,
-                            usage=decided.usage,
-                        )
-                except Exception as e:  # noqa: BLE001 - failures become statuses
-                    failure = ActionResult.failure(action.id, f"{type(e).__name__}: {e}")
-                    failure.duration_ms = (time.monotonic() - started) * 1000
-                    state = apply(self, state, failure)
+            while actions := next_actions(self, state):
+                if len(actions) == 1:
+                    results = [execute_action(actions[0])]
+                else:
+                    with ThreadPoolExecutor(max_workers=len(actions)) as pool:
+                        results = list(pool.map(execute_action, actions))
+                for result in results:
+                    state = apply(self, state, result)
+                    if state.status == "failed":
+                        break
+                if state.status == "failed":
                     break
-                result.duration_ms = (time.monotonic() - started) * 1000
-                state = apply(self, state, result)
 
             if state.status == "failed" and not Path(env.output).exists():
                 if state.last_workspace and Path(state.last_workspace).exists():

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -33,7 +34,32 @@ AUTH_USER = "opencode"
 
 
 class OpenCodeError(HarnessError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        tag: str | None = None,
+        capability: str | None = None,
+    ):
+        super().__init__(message)
+        self.tag = tag
+        self.capability = capability
+
+
+def _parse_error_info(response: httpx.Response) -> tuple[str | None, str | None]:
+    """Extract OpenCode structured error `_tag` and `capability` from a JSON error body."""
+    try:
+        data = response.json()
+    except Exception:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    tag = data.get("_tag")
+    cap = data.get("capability")
+    return (
+        str(tag) if tag is not None else None,
+        str(cap) if cap is not None else None,
+    )
 
 
 class _Retryable(Exception):
@@ -126,13 +152,16 @@ class OpenCodeHarness(Harness):
         self.retries = retries
         self.timeout = timeout
         self._client: httpx.Client | None = None
+        self._lock = threading.RLock()
+        self._decision_unsupported_models: set[tuple[str, str]] = set()
 
     # -- plumbing ---------------------------------------------------------
 
     def _base_url(self) -> str:
-        if self._url is None:
-            self._url = discover_url(None)
-        return self._url
+        with self._lock:
+            if self._url is None:
+                self._url = discover_url(None)
+            return self._url
 
     def _client_auth(self):
         return (AUTH_USER, self._password) if self._password is not None else None
@@ -147,24 +176,32 @@ class OpenCodeHarness(Harness):
     def _request(
         self, method: str, path: str, *, retries: int | None = None, **kwargs
     ) -> httpx.Response:
-        if self._client is None:
-            self._client = self._new_client()
+        with self._lock:
+            if self._client is None:
+                self._client = self._new_client()
+            client = self._client
         budget = self.retries if retries is None else retries
         attempt = 0
         while True:
             try:
-                response = self._client.request(method, path, **kwargs)
+                response = client.request(method, path, **kwargs)
                 if response.status_code >= 500:
                     raise _Retryable(f"{method} {path} -> {response.status_code}")
                 if response.status_code == 401:
+                    tag, cap = _parse_error_info(response)
                     raise OpenCodeError(
                         f"{method} {path} -> 401: the service requires a password "
                         "(pass password=, set $OPENCODE_SERVICE_PASSWORD, or make "
-                        "~/.config/opencode/service-prod.json readable)"
+                        "~/.config/opencode/service-prod.json readable)",
+                        tag=tag,
+                        capability=cap,
                     )
                 if response.status_code >= 400:
+                    tag, cap = _parse_error_info(response)
                     raise OpenCodeError(
-                        f"{method} {path} -> {response.status_code}: {response.text[:300]}"
+                        f"{method} {path} -> {response.status_code}: {response.text[:300]}",
+                        tag=tag,
+                        capability=cap,
                     )
                 return response
             except httpx.TransportError as e:
@@ -179,9 +216,10 @@ class OpenCodeHarness(Harness):
             attempt += 1
 
     def close(self) -> None:
-        if self._client is not None:
-            self._client.close()
-            self._client = None
+        with self._lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
 
     def __enter__(self) -> OpenCodeHarness:
         return self
@@ -412,26 +450,106 @@ class OpenCodeHarness(Harness):
                 parts.append("user:" + (message.get("text") or "")[:80].replace("\n", " "))
         return "; ".join(parts)
 
-    def decide(self, request: DecisionRequest) -> DecisionResult:
-        """Commit a gate's verdict.
+    def _model_not_found_error(self, request: DecisionRequest, exc: OpenCodeError) -> OpenCodeError:
+        loc = request.location or "<server default>"
+        return OpenCodeError(
+            f"model {request.model!r} was not found at location {loc!r} during gate "
+            f"decision for {request.agent!r}: {exc}",
+            tag=exc.tag,
+            capability=exc.capability,
+        )
 
-        Preferred transport: the constrained decisions route (choice question,
-        answer guaranteed in-vocabulary by the server). Many deployments have
-        only chat models, which that route rejects; the fallback is a one-shot
-        generation whose answer is validated against the vocabulary here,
-        fail-closed. Either way the engine receives a value from the declared
-        vocabulary or the run fails - gate prompts never carry verdict
-        instructions.
+    @staticmethod
+    def _decision_prompt(request: DecisionRequest) -> str:
+        vocab = ", ".join(request.vocabulary)
+        return (
+            f"You are the decision gate for agent {request.agent!r}. "
+            f"Based on the review report, answer with exactly one of: {vocab}. "
+            f"Output only that single word and nothing else.\n\n"
+            f"Review report:\n{request.report}"
+        )
+
+    @staticmethod
+    def _parse_vocabulary_answer(request: DecisionRequest, data: dict) -> DecisionResult:
+        usage = _usage_from_data(data)
+        raw = (data.get("text") or "").strip().strip("`'\".,!?:;").strip()
+        for value in request.vocabulary:
+            if raw.casefold() == value.casefold():
+                return DecisionResult(decision=value, reason=None, usage=usage)
+        raise OpenCodeError(
+            f"decision for agent {request.agent!r} came back as {raw!r}, which is not "
+            f"in the declared vocabulary {request.vocabulary}"
+        )
+
+    def decide(self, request: DecisionRequest) -> DecisionResult:
+        """Commit a gate's verdict, strictly validated against the vocabulary.
+
+        When `request.location` is set, uses a short-lived deny-all session at
+        that location (`/api/session` + `/api/session/{id}/generate`), because
+        OpenCode's one-shot `/api/experimental/generate/*` routes resolve
+        against the server's default location instead of the workspace. When
+        `request.location` is None, tries `generate/decisions` and falls back to
+        `generate/text` on `UnsupportedModelError` (cached per model).
         """
+        if request.location is not None:
+            return self._decide_via_session(request)
+
+        model_ref = parse_model_ref(request.model)
+        model_key = (model_ref["providerID"], model_ref["id"])
+        with self._lock:
+            skip_decisions = model_key in self._decision_unsupported_models
+
+        if skip_decisions:
+            return self._decide_via_text(request)
+
         try:
             return self._decide_via_decisions_route(request)
         except OpenCodeError as e:
-            if "not a decision model" not in str(e):
-                raise
-            return self._decide_via_text(request)
+            if e.tag == "UnsupportedModelError" and e.capability in (None, "decision"):
+                with self._lock:
+                    self._decision_unsupported_models.add(model_key)
+                return self._decide_via_text(request)
+            if e.tag == "ModelNotFoundError":
+                raise self._model_not_found_error(request, e) from e
+            raise
+
+    def _decide_via_session(self, request: DecisionRequest) -> DecisionResult:
+        try:
+            created = self._request(
+                "POST",
+                "/api/session",
+                json={
+                    "title": f"rota decide: {request.agent}",
+                    "model": parse_model_ref(request.model),
+                    "location": {"directory": request.location},
+                    "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+                },
+            ).json()["data"]
+        except OpenCodeError as e:
+            if e.tag == "ModelNotFoundError":
+                raise self._model_not_found_error(request, e) from e
+            raise
+
+        session_id = created["id"]
+        try:
+            data = self._request(
+                "POST",
+                f"/api/session/{session_id}/generate",
+                json={"prompt": self._decision_prompt(request)},
+            ).json()["data"]
+        except OpenCodeError as e:
+            if e.tag == "ModelNotFoundError":
+                raise self._model_not_found_error(request, e) from e
+            raise
+        finally:
+            try:
+                self._request("DELETE", f"/api/session/{session_id}")
+            except OpenCodeError:
+                pass
+        return self._parse_vocabulary_answer(request, data)
 
     def _decide_via_decisions_route(self, request: DecisionRequest) -> DecisionResult:
-        payload = {
+        payload: dict = {
             "model": parse_model_ref(request.model),
             "input": [{"type": "text", "text": request.report}],
             "questions": [
@@ -464,27 +582,19 @@ class OpenCodeHarness(Harness):
         raise OpenCodeError(f"no verdict answer returned for agent {request.agent!r}")
 
     def _decide_via_text(self, request: DecisionRequest) -> DecisionResult:
-        vocab = ", ".join(request.vocabulary)
-        prompt = (
-            f"You are the decision gate for agent {request.agent!r}. "
-            f"Based on the review report, answer with exactly one of: {vocab}. "
-            f"Output only that single word and nothing else.\n\n"
-            f"Review report:\n{request.report}"
-        )
-        data = self._request(
-            "POST",
-            "/api/experimental/generate/text",
-            json={"model": parse_model_ref(request.model), "prompt": prompt},
-        ).json()["data"]
-        usage = _usage_from_data(data)
-        raw = (data.get("text") or "").strip().strip("`'\".,!?:;").strip()
-        for value in request.vocabulary:
-            if raw.casefold() == value.casefold():
-                return DecisionResult(decision=value, reason=None, usage=usage)
-        raise OpenCodeError(
-            f"decision for agent {request.agent!r} came back as {raw!r}, which is not "
-            f"in the declared vocabulary {request.vocabulary}"
-        )
+        payload = {
+            "model": parse_model_ref(request.model),
+            "prompt": self._decision_prompt(request),
+        }
+        try:
+            data = self._request("POST", "/api/experimental/generate/text", json=payload).json()[
+                "data"
+            ]
+        except OpenCodeError as e:
+            if e.tag == "ModelNotFoundError":
+                raise self._model_not_found_error(request, e) from e
+            raise
+        return self._parse_vocabulary_answer(request, data)
 
     def validate_models(self, models: list[str], location: str | None = None) -> None:
         params = {"location[directory]": location} if location else None

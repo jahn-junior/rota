@@ -20,7 +20,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from rota.engine import Action, ActionResult, RunEnv, RunState, apply, next_action
+from rota.engine import (
+    Action,
+    ActionResult,
+    RunEnv,
+    RunState,
+    WorkspaceMergeError,
+    apply,
+    next_action,
+    next_actions,
+)
 from rota.graph import Network
 from rota.harnesses import (
     HARNESSES,
@@ -79,8 +88,10 @@ __all__ = [
     "SessionResult",
     "StepRecord",
     "Usage",
+    "WorkspaceMergeError",
     "apply",
     "create_harness",
     "load",
     "next_action",
+    "next_actions",
 ]

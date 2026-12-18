@@ -4,6 +4,7 @@ harness; stub model access belongs to the test suite."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -40,18 +41,21 @@ class FakeHarness(Harness):
         self.script = script or {}
         self._consumed: dict[str, int] = {}
         self._current: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
         self.calls: list[SessionRequest | DecisionRequest] = []
 
     def _advance(self, agent: str, request: SessionRequest | DecisionRequest) -> dict[str, Any]:
-        value = self.script.get(agent)
-        if isinstance(value, list):
-            index = self._consumed.get(agent, 0)
-            if index >= len(value):
-                raise IndexError(
-                    f"FakeHarness script for {agent!r} exhausted after {len(value)} entries"
-                )
-            self._consumed[agent] = index + 1
-            value = value[index]
+        with self._lock:
+            value = self.script.get(agent)
+            if isinstance(value, list):
+                index = self._consumed.get(agent, 0)
+                if index >= len(value):
+                    raise IndexError(
+                        f"FakeHarness script for {agent!r} exhausted after {len(value)} entries"
+                    )
+                self._consumed[agent] = index + 1
+                value = value[index]
+        # Invoke user callables outside the lock so concurrency barrier tests never deadlock.
         if callable(value):
             value = value(request)
         if isinstance(value, str):
@@ -62,22 +66,27 @@ class FakeHarness(Harness):
 
     def _session_entry(self, request: SessionRequest) -> dict[str, Any]:
         entry = self._advance(request.agent, request)
-        self._current[request.agent] = entry
+        with self._lock:
+            self._current[request.agent] = entry
         return entry
 
     def _decision_entry(self, request: DecisionRequest) -> dict[str, Any]:
         # A gate's decide belongs to the activation its session started.
-        return self._current.pop(request.agent, None) or self._advance(request.agent, request)
+        with self._lock:
+            cached = self._current.pop(request.agent, None)
+        return cached if cached is not None else self._advance(request.agent, request)
 
     def run_session(self, request: SessionRequest) -> SessionResult:
-        self.calls.append(request.model_copy(deep=True))
+        with self._lock:
+            self.calls.append(request.model_copy(deep=True))
         entry = self._session_entry(request)
         text = entry.get("text", f"[fake:{request.agent}] session complete")
         usage = entry.get("usage")
         return SessionResult(text=text, usage=usage if isinstance(usage, Usage) else None)
 
     def decide(self, request: DecisionRequest) -> DecisionResult:
-        self.calls.append(request.model_copy(deep=True))
+        with self._lock:
+            self.calls.append(request.model_copy(deep=True))
         entry = self._decision_entry(request)
         decision = entry.get("decision")
         if decision is None:

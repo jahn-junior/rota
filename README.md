@@ -129,10 +129,12 @@ upstream agents have handled the content prior, the engine attaches a
 producers after an `invalid` gate verdict) see what happened along that path
 without seeing unrelated branches.
 
-**Execution.** Sequential, deterministic: one action in flight, ready agents
-run in definition order. When multiple `from` agents feed into an agent, it
-waits until every active upstream `from` branch has finished, then joins their
-workspace edits and prior contexts into one hand-off before running. The run
+**Execution.** Parallel and deterministic: independent ready agents run
+concurrently on isolated workspace copies, and results fold in definition order.
+When multiple `from` agents feed into an agent, it waits until every active
+upstream `from` branch has finished, then merges their workspace edits (failing
+cleanly on overlapping/conflicting edits) and prior contexts into one hand-off
+before running. Multiple terminal branches also merge at finalization. The run
 completes when nothing remains to run and the final output is materialized.
 Failures are statuses, not exceptions: a failed run returns a `RunResult` with a
 structured error (agent, action, cause) and a full trace, and leaves the partial
@@ -190,11 +192,15 @@ model access.
     `OPENCODE_SERVICE_PASSWORD` > OpenCode's own registration file
     (`~/.config/opencode/service-prod.json`); URL falls back to
     `opencode service status`, then the default port.
-  - **Gate verdicts**: the constrained decisions route when the gate's model
-    supports it, and - because many deployments enable only chat models, which
-    that route rejects - a one-shot fallback whose answer is validated against
-    the declared vocabulary, fail-closed. Either way, gate prompt files never
-    carry verdict instructions, and an out-of-vocabulary answer fails the run.
+  - **Gate verdicts**: when a workspace `location` is present (all `Network.run`
+    calls), verdicts run inside a short-lived, deny-all session at that
+    location via `/api/session/{id}/generate`, ensuring models resolve at the
+    same location as the sessions themselves and reporting token/cost usage.
+    When `location` is omitted on a standalone `DecisionRequest`, rota tries
+    `generate/decisions` first and falls back to `generate/text` on
+    `UnsupportedModelError` (cached per model). Either way, the answer is
+    validated against the declared vocabulary fail-closed, and gate prompt files
+    never carry verdict instructions.
   - **Deny-all permission ruleset**: every session's rules end with
     `{"action": "*", "resource": "*", "effect": "deny"}` after the
     workspace-shaped allows (reads/globs in input and output, edits in
@@ -230,14 +236,16 @@ identical semantics, no rewrite:
 
 ```python
 state = rota.RunState.begin(net, env)          # small, JSON-serializable
-while (action := rota.next_action(net, state)) is not None:
-    result = execute(action)                    # YOUR side effects:
-    state = rota.apply(net, state, result)     #   Materialize / Session / Decide
+while actions := rota.next_actions(net, state):
+    results = execute_in_parallel(actions)      # YOUR side effects:
+    for result in results:                      #   Materialize / Session / Decide / Finalize
+        state = rota.apply(net, state, result)
 ```
 
-`next_action`/`apply` do no I/O, read no clock, roll no dice: replay-safe by
-construction. `RunEnv.build(...)` is the driver-side setup step (paths,
-prompt files, validation).
+`next_actions`/`apply` do no I/O, read no clock, roll no dice: replay-safe by
+construction (`next_action` is also available when single-stepping).
+`RunEnv.build(...)` is the driver-side setup step (paths, prompt files,
+validation).
 
 ## CLI
 

@@ -518,3 +518,305 @@ def test_decide_text_fallback_handles_punctuation_and_backticks():
     )
     assert harness.decide(req).decision == "valid"
     assert harness.decide(req).decision == "invalid"
+
+
+@respx.mock
+def test_decide_with_location_uses_session_generate_and_reports_usage():
+    import json
+
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/session").mock(
+        return_value=httpx.Response(200, json={"data": {"id": "ses_dec"}})
+    )
+    respx.post(f"{BASE}/api/session/ses_dec/generate").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "text": "valid",
+                    "tokens": {"input": 40, "output": 1, "reasoning": 5},
+                    "cost": 0.002,
+                }
+            },
+        )
+    )
+    del_route = respx.delete(f"{BASE}/api/session/ses_dec").mock(return_value=httpx.Response(204))
+
+    result = harness.decide(
+        DecisionRequest(
+            agent="reviewer",
+            model="openrouter/qwen/qwen4-35b-a3b",
+            report="Report: all good.",
+            vocabulary=["valid", "invalid"],
+            location="/w/project",
+        )
+    )
+    assert result.decision == "valid"
+    assert result.usage is not None
+    assert result.usage.input_tokens == 40
+    assert result.usage.reasoning_tokens == 5
+    assert result.usage.cost_usd == pytest.approx(0.002)
+    assert del_route.call_count == 1
+
+    body = json.loads(respx.calls[0].request.content)
+    assert body["location"] == {"directory": "/w/project"}
+    assert body["model"] == {"providerID": "openrouter", "id": "qwen/qwen4-35b-a3b"}
+    assert body["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"}]
+
+
+@respx.mock
+def test_decide_with_location_fails_closed_on_garbage_and_still_deletes():
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/session").mock(
+        return_value=httpx.Response(200, json={"data": {"id": "ses_dec"}})
+    )
+    respx.post(f"{BASE}/api/session/ses_dec/generate").mock(
+        return_value=httpx.Response(200, json={"data": {"text": "maybe"}})
+    )
+    del_route = respx.delete(f"{BASE}/api/session/ses_dec").mock(return_value=httpx.Response(204))
+
+    with pytest.raises(OpenCodeError, match="vocabulary"):
+        harness.decide(
+            DecisionRequest(
+                agent="reviewer",
+                model="prov/m",
+                report="r",
+                vocabulary=["valid", "invalid"],
+                location="/w/project",
+            )
+        )
+    assert del_route.call_count == 1
+
+
+@respx.mock
+def test_decide_without_location_omits_location_and_uses_generate_routes():
+    import json
+
+    harness = rota.OpenCodeHarness(url=BASE)
+    choice_ok = httpx.Response(
+        200,
+        json={"data": {"answers": [{"type": "choice", "name": "verdict", "choice": "valid"}]}},
+    )
+    respx.post(f"{BASE}/api/experimental/generate/decisions").mock(
+        side_effect=[
+            choice_ok,
+            httpx.Response(
+                422,
+                json={
+                    "_tag": "UnsupportedModelError",
+                    "capability": "decision",
+                    "message": "not a decision model",
+                },
+            ),
+        ]
+    )
+    respx.post(f"{BASE}/api/experimental/generate/text").mock(
+        return_value=httpx.Response(200, json={"data": {"text": "valid"}})
+    )
+
+    harness.decide(
+        DecisionRequest(
+            agent="reviewer", model="prov/d1", report="r", vocabulary=["valid", "invalid"]
+        )
+    )
+    assert "location" not in json.loads(respx.calls[-1].request.content)
+
+    harness.decide(
+        DecisionRequest(
+            agent="reviewer", model="prov/c1", report="r", vocabulary=["valid", "invalid"]
+        )
+    )
+    assert "location" not in json.loads(respx.calls[-1].request.content)
+
+
+@respx.mock
+def test_decide_model_not_found_raises_with_location_and_no_fallback():
+    harness = rota.OpenCodeHarness(url=BASE)
+    respx.post(f"{BASE}/api/session").mock(
+        return_value=httpx.Response(
+            404,
+            json={
+                "_tag": "ModelNotFoundError",
+                "providerID": "openrouter",
+                "modelID": "qwen/qwen4-35b-a3b",
+                "message": "Model not found: openrouter/qwen/qwen4-35b-a3b",
+            },
+        )
+    )
+    text_route = respx.post(f"{BASE}/api/experimental/generate/text").mock(
+        return_value=httpx.Response(200, json={"data": {"text": "valid"}})
+    )
+    with pytest.raises(OpenCodeError, match="/w/my-workspace"):
+        harness.decide(
+            DecisionRequest(
+                agent="surveyor",
+                model="openrouter/qwen/qwen4-35b-a3b",
+                report="r",
+                vocabulary=["surveyed"],
+                location="/w/my-workspace",
+            )
+        )
+    assert text_route.call_count == 0
+
+
+@respx.mock
+def test_decide_unsupported_model_falls_back_and_caches_capability():
+    harness = rota.OpenCodeHarness(url=BASE)
+    decisions_route = respx.post(f"{BASE}/api/experimental/generate/decisions").mock(
+        return_value=httpx.Response(
+            422,
+            json={
+                "_tag": "UnsupportedModelError",
+                "providerID": "openrouter",
+                "modelID": "qwen/qwen4-35b-a3b",
+                "capability": "decision",
+                "message": "different server wording entirely",
+            },
+        )
+    )
+    text_route = respx.post(f"{BASE}/api/experimental/generate/text").mock(
+        return_value=httpx.Response(200, json={"data": {"text": "valid"}})
+    )
+
+    req = DecisionRequest(
+        agent="reviewer",
+        model="openrouter/qwen/qwen4-35b-a3b",
+        report="r",
+        vocabulary=["valid", "invalid"],
+    )
+    assert harness.decide(req).decision == "valid"
+    assert decisions_route.call_count == 1
+    assert text_route.call_count == 1
+
+    # Second call for the same model skips the doomed decisions round trip.
+    assert harness.decide(req).decision == "valid"
+    assert decisions_route.call_count == 1
+    assert text_route.call_count == 2
+
+
+def test_network_run_passes_same_location_to_validate_and_decide(tmp_path):
+    from rota.harnesses.base import common_parent
+
+    docs = tmp_path / "inputs" / "wrapt"
+    docs.mkdir(parents=True)
+    (docs / "a.rst").write_text("hi\n", encoding="utf-8")
+    out = tmp_path / "outputs" / "wrapt"
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "surveyor.md").write_text("survey\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "surveyor": {
+                    "model": "prov/x",
+                    "prompt": "surveyor.md",
+                    "decision": ["surveyed"],
+                }
+            }
+        }
+    )
+
+    recorded: dict[str, object] = {}
+
+    class RecordingHarness:
+        def validate_models(self, models, location=None):
+            recorded["validate_location"] = location
+
+        def run_session(self, request):
+            return rota.SessionResult(text="survey report")
+
+        def decide(self, request):
+            recorded["decide_location"] = request.location
+            return rota.DecisionResult(decision="surveyed")
+
+    result = net.run(
+        input=str(docs),
+        output=str(out),
+        prompts=str(prompts),
+        harness=RecordingHarness(),
+    )
+    assert result.status == "completed"
+    expected = str(common_parent([str(docs), str(out)]))
+    assert recorded["validate_location"] == expected
+    assert recorded["decide_location"] == expected
+
+
+@respx.mock
+def test_concurrent_opencode_sessions(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.md").write_text("base\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    (prompts / "a.md").write_text("a\n", encoding="utf-8")
+    (prompts / "b.md").write_text("b\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "a": {"model": "prov/m", "prompt": "a.md"},
+                "b": {"model": "prov/m", "prompt": "b.md"},
+            }
+        }
+    )
+
+    respx.get(f"{BASE}/api/model").mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"providerID": "prov", "id": "m", "enabled": True}]}
+        )
+    )
+    respx.post(f"{BASE}/api/session").mock(
+        side_effect=[
+            httpx.Response(200, json={"data": {"id": "ses_a"}}),
+            httpx.Response(200, json={"data": {"id": "ses_b"}}),
+        ]
+    )
+    for sid in ("ses_a", "ses_b"):
+        respx.post(f"{BASE}/api/session/{sid}/prompt").mock(
+            return_value=httpx.Response(200, json={"data": {"id": "m1"}})
+        )
+        respx.get(f"{BASE}/api/session/{sid}/permission").mock(
+            return_value=httpx.Response(200, json={"data": []})
+        )
+        respx.post(f"{BASE}/api/experimental/session/{sid}/wait").mock(
+            return_value=httpx.Response(204)
+        )
+        respx.get(f"{BASE}/api/session/{sid}/message").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "type": "assistant",
+                            "id": "m2",
+                            "content": [{"type": "text", "text": f"done {sid}"}],
+                            "finish": "stop",
+                        }
+                    ]
+                },
+            )
+        )
+        respx.get(f"{BASE}/api/session/{sid}").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": sid,
+                        "cost": 0.01,
+                        "tokens": {"input": 5, "output": 2, "reasoning": 0},
+                    }
+                },
+            )
+        )
+        respx.delete(f"{BASE}/api/session/{sid}").mock(return_value=httpx.Response(204))
+
+    harness = rota.OpenCodeHarness(url=BASE)
+    result = net.run(
+        input=str(docs),
+        output=str(tmp_path / "dist"),
+        prompts=str(prompts),
+        harness=harness,
+    )
+    assert result.status == "completed", result.error
+    assert result.cost == pytest.approx(0.02)

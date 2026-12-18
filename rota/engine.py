@@ -183,13 +183,14 @@ class RunState(BaseModel):
     pending: list[str] = Field(default_factory=list)
     waiting: list[str] = Field(default_factory=list)
     inbox: dict[str, list[Delivery]] = Field(default_factory=dict)
-    active_workspace: str | None = None
-    active_trail: list[str] = Field(default_factory=list)
-    active_lineage: dict[str, Contribution] = Field(default_factory=dict)
-    active_lineage_order: dict[str, int] = Field(default_factory=dict)
+    active_workspaces: dict[str, str] = Field(default_factory=dict)
+    active_trails: dict[str, list[str]] = Field(default_factory=dict)
+    active_lineages: dict[str, dict[str, Contribution]] = Field(default_factory=dict)
+    active_lineage_orders: dict[str, dict[str, int]] = Field(default_factory=dict)
+    decide_reports: dict[str, str] = Field(default_factory=dict)
+    agent_action_ids: dict[str, int] = Field(default_factory=dict)
+    finalize_action_id: int | None = None
     last_workspace: str | None = None
-    decide_for: str | None = None
-    gate_report: str = ""
     terminal_deliveries: list[Delivery] = Field(default_factory=list)
     finalized: bool = False
     context: dict[str, Contribution] = Field(default_factory=dict)
@@ -199,13 +200,16 @@ class RunState(BaseModel):
 
     @classmethod
     def begin(cls, net: Network, env: RunEnv) -> RunState:
+        entries = net.entry_agents()
         return cls(
             network_name=net.name,
             input=env.input,
             output=env.output,
             work_dir=env.work_dir,
             prompts=env.prompts,
-            pending=net.entry_agents(),
+            pending=entries,
+            agent_action_ids={agent: i + 1 for i, agent in enumerate(entries)},
+            next_action_id=len(entries) + 1,
         )
 
     def to_json(self) -> str:
@@ -233,10 +237,10 @@ class RunState(BaseModel):
         )
 
 
-def _agent_workspace_path(state: RunState, agent: str) -> str:
+def _agent_workspace_path(state: RunState, agent: str, action_id: int) -> str:
     in_path = Path(state.input)
     suffix = in_path.suffix if in_path.is_file() else ""
-    return str(Path(state.work_dir) / f"{state.next_action_id}_{agent}{suffix}")
+    return str(Path(state.work_dir) / f"{action_id}_{agent}{suffix}")
 
 
 def _merge_deliveries(
@@ -273,19 +277,14 @@ def _merge_deliveries(
 def _compose_prompt(net: Network, state: RunState, agent: str) -> str:
     """Assemble a session prompt from plain-text instructions, workspace
     paths, and prior agent contributions from this content's lineage."""
-    assert state.active_workspace is not None
+    workspace = state.active_workspaces[agent]
     out_mode = "read-only" if net.agent(agent).is_gate() else "writable"
     sections = [
         state.prompts[agent].rstrip(),
-        (
-            f"## Workspace\n"
-            f"- Input (read-only): {state.input}\n"
-            f"- Output ({out_mode}): {state.active_workspace}"
-        ),
+        (f"## Workspace\n- Input (read-only): {state.input}\n- Output ({out_mode}): {workspace}"),
     ]
-    prior = [
-        (name, state.active_lineage[name]) for name in net.agents if name in state.active_lineage
-    ]
+    agent_lineage = state.active_lineages.get(agent, {})
+    prior = [(name, agent_lineage[name]) for name in net.agents if name in agent_lineage]
     if prior:
         ctx_lines = ["## Prior agent context"]
         for name, c in prior:
@@ -301,54 +300,75 @@ def _compose_prompt(net: Network, state: RunState, agent: str) -> str:
     return "\n\n".join(sections) + "\n"
 
 
-def next_action(net: Network, state: RunState) -> Action | None:
-    """Pure: the next action to execute, or None when the run is over."""
+def next_actions(net: Network, state: RunState) -> list[Action]:
+    """Pure: all currently ready actions that may execute concurrently."""
     if state.status != "running":
-        return None
-    if state.decide_for is not None:
-        agent = state.decide_for
-        spec = net.agent(agent)
-        return Action(
-            id=state.next_action_id,
-            kind="decide",
-            agent=agent,
-            model=spec.model,
-            report=state.gate_report,
-            vocabulary=spec.decision or [],
-        )
+        return []
     if state.pending:
-        agent = state.pending[0]
-        if state.active_workspace is None:
-            deliveries = state.inbox.get(agent, [])
-            base, sources, _, _, _ = _merge_deliveries(deliveries, state.input)
-            return Action(
-                id=state.next_action_id,
-                kind="materialize",
-                agent=agent,
+        actions: list[Action] = []
+        for agent in state.pending:
+            action_id = state.agent_action_ids[agent]
+            spec = net.agent(agent)
+            if agent in state.decide_reports:
+                actions.append(
+                    Action(
+                        id=action_id,
+                        kind="decide",
+                        agent=agent,
+                        model=spec.model,
+                        report=state.decide_reports[agent],
+                        vocabulary=spec.decision or [],
+                    )
+                )
+            elif agent not in state.active_workspaces:
+                deliveries = state.inbox.get(agent, [])
+                base, sources, _, _, _ = _merge_deliveries(deliveries, state.input)
+                actions.append(
+                    Action(
+                        id=action_id,
+                        kind="materialize",
+                        agent=agent,
+                        input=base,
+                        sources=sources,
+                        output=_agent_workspace_path(state, agent, action_id),
+                    )
+                )
+            else:
+                actions.append(
+                    Action(
+                        id=action_id,
+                        kind="session",
+                        agent=agent,
+                        model=spec.model,
+                        prompt=_compose_prompt(net, state, agent),
+                        workspace=state.active_workspaces[agent],
+                        read_only=spec.is_gate(),
+                    )
+                )
+        return actions
+    if not state.finalized:
+        action_id = (
+            state.finalize_action_id
+            if state.finalize_action_id is not None
+            else state.next_action_id
+        )
+        base, sources, _, _, _ = _merge_deliveries(state.terminal_deliveries, state.input)
+        return [
+            Action(
+                id=action_id,
+                kind="finalize",
                 input=base,
                 sources=sources,
-                output=_agent_workspace_path(state, agent),
+                output=state.output,
             )
-        spec = net.agent(agent)
-        return Action(
-            id=state.next_action_id,
-            kind="session",
-            agent=agent,
-            model=spec.model,
-            prompt=_compose_prompt(net, state, agent),
-            workspace=state.active_workspace,
-            read_only=spec.is_gate(),
-        )
-    if not state.finalized:
-        base, sources, _, _, _ = _merge_deliveries(state.terminal_deliveries, state.input)
-        return Action(
-            id=state.next_action_id,
-            kind="finalize",
-            input=base,
-            sources=sources,
-            output=state.output,
-        )
-    return None
+        ]
+    return []
+
+
+def next_action(net: Network, state: RunState) -> Action | None:
+    """Pure: the next action to execute, or None when the run is over."""
+    actions = next_actions(net, state)
+    return actions[0] if actions else None
 
 
 def _condition_subject(contribution: Contribution) -> str:
@@ -382,15 +402,35 @@ def _can_reach(net: Network, start: str, target: str) -> bool:
     return False
 
 
+def _can_reach_within(net: Network, start: str, target: str, active: set[str]) -> bool:
+    """True if `start` reaches `target` staying inside `active` intermediate nodes."""
+    if start == target:
+        return False
+    seen = {start}
+    stack = [start]
+    while stack:
+        node = stack.pop()
+        for link in net.agent(node).to:
+            if link.agent == target:
+                return True
+            if link.agent in active and link.agent not in seen:
+                seen.add(link.agent)
+                stack.append(link.agent)
+    return False
+
+
 def _promote_ready(net: Network, state: RunState) -> None:
     """Move waiting agents to pending once no active/upstream waiting agent can reach them."""
     order = {name: i for i, name in enumerate(net.agents)}
     while True:
+        active = set(state.pending) | set(state.waiting)
         promoted = []
         for w in state.waiting:
             blocked_by_pending = any(_can_reach(net, p, w) for p in state.pending)
             blocked_by_waiting = any(
-                u != w and _can_reach(net, u, w) and not _can_reach(net, w, u)
+                u != w
+                and _can_reach_within(net, u, w, active)
+                and not _can_reach_within(net, w, u, active)
                 for u in state.waiting
             )
             if not blocked_by_pending and not blocked_by_waiting:
@@ -400,6 +440,8 @@ def _promote_ready(net: Network, state: RunState) -> None:
         for w in promoted:
             state.waiting.remove(w)
             state.pending.append(w)
+            state.agent_action_ids[w] = state.next_action_id
+            state.next_action_id += 1
         state.pending.sort(key=order.__getitem__)
 
 
@@ -422,19 +464,20 @@ def _record(state: RunState, **kwargs) -> None:
 def _finish_agent_step(
     net: Network, state: RunState, agent: str, contribution: Contribution, step_seq: int
 ) -> None:
-    assert state.active_workspace is not None
+    workspace = state.active_workspaces.pop(agent)
+    trail = state.active_trails.pop(agent, [])
+    lineage = state.active_lineages.pop(agent, {})
+    lineage_order = state.active_lineage_orders.pop(agent, {})
+    state.agent_action_ids.pop(agent, None)
+    state.pending.remove(agent)
+
     outgoing = Delivery(
         sender=agent,
-        workspace=state.active_workspace,
-        trail=list(state.active_trail),
-        lineage={**state.active_lineage, agent: contribution},
-        lineage_order={**state.active_lineage_order, agent: step_seq},
+        workspace=workspace,
+        trail=trail,
+        lineage={**lineage, agent: contribution},
+        lineage_order={**lineage_order, agent: step_seq},
     )
-    state.pending = state.pending[1:]
-    state.active_workspace = None
-    state.active_trail = []
-    state.active_lineage = {}
-    state.active_lineage_order = {}
 
     fired = False
     for link in net.agent(agent).to:
@@ -443,21 +486,31 @@ def _finish_agent_step(
             fired = True
     if not fired:
         state.terminal_deliveries.append(outgoing)
+    if agent in state.inbox and agent not in state.waiting:
+        state.waiting.append(agent)
     _promote_ready(net, state)
+    if (
+        not state.pending
+        and not state.waiting
+        and not state.finalized
+        and state.finalize_action_id is None
+    ):
+        state.finalize_action_id = state.next_action_id
+        state.next_action_id += 1
 
 
 def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
-    """Pure fold: the next state given the driver's result for the outstanding action."""
-    action = next_action(net, state)
-    if action is None:
+    """Pure fold: the next state given the driver's result for one in-flight action."""
+    in_flight = {a.id: a for a in next_actions(net, state)}
+    if not in_flight:
         raise ValueError("apply() called but no action is in flight")
-    if result.action_id != action.id:
+    if result.action_id not in in_flight:
         raise ValueError(
-            f"result is for action {result.action_id}, but action {action.id} is in flight"
+            f"result is for action {result.action_id}, not in flight ({sorted(in_flight)})"
         )
 
+    action = in_flight[result.action_id]
     new = state.model_copy(deep=True)
-    new.next_action_id = action.id + 1
 
     if result.kind == "failure":
         new.status = "failed"
@@ -475,6 +528,7 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
 
     if action.kind == "finalize":
         new.finalized = True
+        new.finalize_action_id = None
         new.status = "completed"
         _record(new, action="finalize", duration_ms=result.duration_ms)
         return new
@@ -486,11 +540,13 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
         assert action.output is not None
         deliveries = new.inbox.pop(agent, [])
         _, _, trail, lineage, lineage_order = _merge_deliveries(deliveries, new.input)
-        new.active_workspace = action.output
-        new.active_trail = [*trail, action.output]
-        new.active_lineage = lineage
-        new.active_lineage_order = lineage_order
+        new.active_workspaces[agent] = action.output
+        new.active_trails[agent] = [*trail, action.output]
+        new.active_lineages[agent] = lineage
+        new.active_lineage_orders[agent] = lineage_order
         new.last_workspace = action.output
+        new.agent_action_ids[agent] = new.next_action_id
+        new.next_action_id += 1
         _record(new, agent=agent, action="materialize", duration_ms=result.duration_ms)
         return new
 
@@ -506,8 +562,9 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
             duration_ms=result.duration_ms,
         )
         if spec.is_gate():
-            new.gate_report = result.text or ""
-            new.decide_for = agent
+            new.decide_reports[agent] = result.text or ""
+            new.agent_action_ids[agent] = new.next_action_id
+            new.next_action_id += 1
         else:
             contrib = Contribution(agent=agent, kind="response", text=result.text or "")
             new.context[agent] = contrib
@@ -534,8 +591,7 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
         )
         return new
 
-    report = new.gate_report
-    new.gate_report = ""
+    report = new.decide_reports.pop(agent, "")
     reason = result.reason if result.reason is not None else report
     contrib = Contribution(
         agent=agent,
@@ -545,7 +601,6 @@ def apply(net: Network, state: RunState, result: ActionResult) -> RunState:
         reason=reason,
     )
     new.context[agent] = contrib
-    new.decide_for = None
     _record(
         new,
         agent=agent,

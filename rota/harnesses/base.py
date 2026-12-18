@@ -44,6 +44,7 @@ class DecisionRequest(BaseModel):
     model: str
     report: str
     vocabulary: list[str]
+    location: str | None = None
 
 
 class DecisionResult(BaseModel):
