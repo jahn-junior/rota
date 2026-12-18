@@ -17,10 +17,12 @@ from rota.harnesses.base import (
     SessionResult,
 )
 from rota.harnesses.opencode import OpenCodeError, OpenCodeHarness
+from rota.harnesses.openrouter import OpenRouterError, OpenRouterHarness
 from rota.models import ConfigError
 
 HARNESSES: dict[str, type[Harness]] = {
     "opencode": OpenCodeHarness,
+    "openrouter": OpenRouterHarness,
 }
 
 
@@ -37,6 +39,8 @@ __all__ = [
     "HarnessError",
     "OpenCodeError",
     "OpenCodeHarness",
+    "OpenRouterError",
+    "OpenRouterHarness",
     "create_harness",
     "DecisionRequest",
     "DecisionResult",

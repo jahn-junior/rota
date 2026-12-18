@@ -48,11 +48,36 @@ def test_parse_model_ref():
         parse_model_ref("glm-5.3")
 
 
-def test_discover_url_explicit():
+def test_discover_url_explicit_and_env(monkeypatch):
+    monkeypatch.delenv("OPENCODE_SERVICE_URL", raising=False)
+    monkeypatch.delenv("OPENCODE_URL", raising=False)
     assert discover_url("http://custom:1234") == "http://custom:1234"
+
+    monkeypatch.setenv("OPENCODE_URL", "http://remote-url:4096")
+    assert discover_url(None) == "http://remote-url:4096"
+
+    monkeypatch.setenv("OPENCODE_SERVICE_URL", "http://service-url:4096")
+    assert discover_url(None) == "http://service-url:4096"
+
+
+def test_discover_password_env(monkeypatch):
+    from rota.harnesses.opencode import discover_password
+
+    monkeypatch.delenv("OPENCODE_SERVICE_PASSWORD", raising=False)
+    monkeypatch.delenv("OPENCODE_PASSWORD", raising=False)
+    assert discover_password("explicit-pw") == "explicit-pw"
+
+    monkeypatch.setenv("OPENCODE_PASSWORD", "serve-pw")
+    assert discover_password(None) == "serve-pw"
+
+    monkeypatch.setenv("OPENCODE_SERVICE_PASSWORD", "service-pw")
+    assert discover_password(None) == "service-pw"
 
 
 def test_discover_url_falls_back_to_default(monkeypatch):
+    monkeypatch.delenv("OPENCODE_SERVICE_URL", raising=False)
+    monkeypatch.delenv("OPENCODE_URL", raising=False)
+
     def boom(*args, **kwargs):
         raise RuntimeError("no opencode")
 

@@ -67,9 +67,14 @@ class _Retryable(Exception):
 
 
 def discover_url(explicit: str | None = None) -> str:
-    """Explicit URL -> `opencode service status` -> default port."""
+    """Explicit URL -> $OPENCODE_SERVICE_URL -> $OPENCODE_URL ->
+    `opencode service status` -> default port."""
     if explicit:
         return explicit
+    for var in ("OPENCODE_SERVICE_URL", "OPENCODE_URL"):
+        env = os.environ.get(var)
+        if env:
+            return env
     try:
         out = subprocess.run(
             ["opencode", "service", "status"],
@@ -87,12 +92,14 @@ def discover_url(explicit: str | None = None) -> str:
 
 
 def discover_password(explicit: str | None = None) -> str | None:
-    """Explicit password -> $OPENCODE_SERVICE_PASSWORD -> ~/.config/opencode/service-prod.json."""
+    """Explicit password -> $OPENCODE_SERVICE_PASSWORD -> $OPENCODE_PASSWORD ->
+    ~/.config/opencode/service-prod.json."""
     if explicit:
         return explicit
-    env = os.environ.get("OPENCODE_SERVICE_PASSWORD")
-    if env:
-        return env
+    for var in ("OPENCODE_SERVICE_PASSWORD", "OPENCODE_PASSWORD"):
+        env = os.environ.get(var)
+        if env:
+            return env
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
     candidates = dict.fromkeys(
         [

@@ -7,9 +7,8 @@ wired together with `from`/`to` links. Agents run as tool-using
 [OpenCode](https://opencode.ai) sessions inside strict guardrails - they read
 the input workspace, edit the output workspace, and gate agents decide
 `valid`/`invalid` on the work. rota is domain-agnostic: nothing in the core
-knows or cares what the workspaces contain. Documentation pipelines are one
-use case (the shipped example demonstrates one); code review, configuration
-rewrites, and any tree-of-work transformation fit the same model.
+knows or cares what the workspaces contain. Documentation pipelines are one use case; code review,
+configuration rewrites, and any tree-of-work transformation fit the same model.
 
 ## Install
 
@@ -22,9 +21,8 @@ runs (`opencode service status` to check).
 
 ## Quickstart
 
-The shipped example refines a body of documentation until a reviewer
-approves it - rota's own use case, and a good stand-in for any staged
-network:
+For instance, a network that refines a body of documentation until a reviewer
+approves it:
 
 ```yaml
 name: doc-refine
@@ -189,9 +187,10 @@ model access.
   gate decisions, model validation, discovery, retries. Things it resolves for
   you:
   - **Service URL and password**: explicit `url=`/`password=` >
-    `OPENCODE_SERVICE_PASSWORD` > OpenCode's own registration file
-    (`~/.config/opencode/service-prod.json`); URL falls back to
-    `opencode service status`, then the default port.
+    `OPENCODE_SERVICE_URL`/`OPENCODE_URL` and
+    `OPENCODE_SERVICE_PASSWORD`/`OPENCODE_PASSWORD` > `opencode service status`
+    and OpenCode's registration file (`~/.config/opencode/service-prod.json`) >
+    default port.
   - **Gate verdicts**: when a workspace `location` is present (all `Network.run`
     calls), verdicts run inside a short-lived, deny-all session at that
     location via `/api/session/{id}/generate`, ensuring models resolve at the
@@ -220,7 +219,22 @@ model access.
     inspection (its ID is in the error), and the error carries a digest of its
     recent messages and tool calls.
 
-One deployment note: OpenCode resolves models **per location**, and a run's
+- `openrouter` - direct OpenRouter Chat Completions harness for remote/CI
+  environments (such as GitHub Actions) where no OpenCode server is running:
+  - **Authentication**: reads `OPENROUTER_API_KEY` from the environment (or
+    explicit `OpenRouterHarness(api_key=...)`) and `OPENROUTER_BASE_URL` if
+    overriding the API endpoint. Missing or unauthorized keys fail fast before
+    any agent runs.
+  - **Model refs**: accepts both OpenRouter IDs (`z-ai/glm-5.3`) and
+    OpenCode-style `openrouter/` prefixes (`openrouter/z-ai/glm-5.3`), plus
+    optional `#variant` reasoning-effort suffixes.
+  - **Workspace guardrails**: runs an in-process tool loop (`read_file`,
+    `list_files`, `grep`, plus `write_file`/`edit_file`/`delete_file` for
+    producers) strictly jailed to `input`/`output`; read-only gates receive no
+    write tools at all. Gate verdicts use a single-turn completion validated
+    fail-closed against the declared vocabulary.
+
+One deployment note (for `opencode`): OpenCode resolves models **per location**, and a run's
 sessions execute at the common parent of `input:` and `output:`. Locations
 resolve lazily - a directory the service has never served may return an
 empty model list on first contact (rota polls briefly to let it warm up), and

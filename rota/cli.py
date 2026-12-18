@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--input", help="input path (file or directory)")
     run_p.add_argument("--output", help="output path (file or directory)")
     run_p.add_argument("--prompts", help="directory of prompt files")
-    run_p.add_argument("--harness", help="built-in harness name (e.g. opencode)")
+    run_p.add_argument("--harness", help="built-in harness name (e.g. opencode, openrouter)")
 
     args = parser.parse_args(argv)
 

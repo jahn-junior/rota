@@ -419,6 +419,15 @@ def _can_reach_within(net: Network, start: str, target: str, active: set[str]) -
     return False
 
 
+def _blocks_waiting(net: Network, u: str, w: str, active: set[str]) -> bool:
+    if u == w or not _can_reach(net, u, w):
+        return False
+    if not _can_reach(net, w, u):
+        return True
+    # Mutual cycle: keep the downstream node waiting while an upstream one in `active` leads to it.
+    return _can_reach_within(net, u, w, active) and not _can_reach_within(net, w, u, active)
+
+
 def _promote_ready(net: Network, state: RunState) -> None:
     """Move waiting agents to pending once no active/upstream waiting agent can reach them."""
     order = {name: i for i, name in enumerate(net.agents)}
@@ -427,12 +436,7 @@ def _promote_ready(net: Network, state: RunState) -> None:
         promoted = []
         for w in state.waiting:
             blocked_by_pending = any(_can_reach(net, p, w) for p in state.pending)
-            blocked_by_waiting = any(
-                u != w
-                and _can_reach_within(net, u, w, active)
-                and not _can_reach_within(net, w, u, active)
-                for u in state.waiting
-            )
+            blocked_by_waiting = any(_blocks_waiting(net, u, w, active) for u in state.waiting)
             if not blocked_by_pending and not blocked_by_waiting:
                 promoted.append(w)
         if not promoted:

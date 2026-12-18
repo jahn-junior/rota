@@ -1068,3 +1068,85 @@ def test_cycle_with_multi_sender_handoff_orders_upstream_before_downstream(tmp_p
     assert (out / "doc.md").read_text(encoding="utf-8") == (
         "raw\ntranslated\nculled\ntranslated\nculled\n"
     )
+
+
+def test_self_loop_and_multi_hop_join_waiting(tmp_path):
+    """A self-looping branch must finish before a downstream join runs, even
+    when another entry branch has already delivered to the join."""
+    from pathlib import Path
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "file.txt").write_text("0\n", encoding="utf-8")
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    for name in ("fast", "gate", "worker", "join"):
+        (prompts / f"{name}.md").write_text(f"{name}\n", encoding="utf-8")
+
+    net = rota.load(
+        {
+            "agents": {
+                "fast": {"model": "m/x", "prompt": "fast.md", "to": [{"agent": "join"}]},
+                "gate": {
+                    "model": "m/x",
+                    "prompt": "gate.md",
+                    "decision": ["go"],
+                    "to": [{"agent": "worker", "when": "go"}],
+                },
+                "worker": {
+                    "model": "m/x",
+                    "prompt": "worker.md",
+                    "from": [{"agent": "gate"}, {"agent": "worker"}],
+                    "to": [
+                        {"agent": "worker", "when": {"not": {"contains": "DONE"}}},
+                        {"agent": "join", "when": {"contains": "DONE"}},
+                    ],
+                },
+                "join": {
+                    "model": "m/x",
+                    "prompt": "join.md",
+                    "from": [{"agent": "fast"}, {"agent": "worker"}],
+                },
+            }
+        }
+    )
+
+    def on_fast(req):
+        (Path(req.permissions.write[0]) / "fast.txt").write_text("ok\n", encoding="utf-8")
+        return "fast"
+
+    def w1(req):
+        (Path(req.permissions.write[0]) / "file.txt").write_text("1\n", encoding="utf-8")
+        return "pass1"
+
+    def w2(req):
+        (Path(req.permissions.write[0]) / "file.txt").write_text("2\n", encoding="utf-8")
+        return "DONE"
+
+    join_saw = {}
+
+    def on_join(req):
+        ws = Path(req.permissions.write[0])
+        join_saw["file"] = (ws / "file.txt").read_text(encoding="utf-8")
+        join_saw["fast"] = (ws / "fast.txt").exists()
+        return "joined"
+
+    fake = FakeHarness(
+        {
+            "fast": on_fast,
+            "gate": {"text": "ok", "decision": "go"},
+            "worker": [w1, w2],
+            "join": on_join,
+        }
+    )
+    out = tmp_path / "dist"
+    result = net.run(input=str(docs), output=str(out), prompts=str(prompts), harness=fake)
+    assert result.status == "completed", result.error
+    assert [r.agent for r in result.trace if r.action == "session"] == [
+        "fast",
+        "gate",
+        "worker",
+        "worker",
+        "join",
+    ]
+    assert join_saw == {"file": "2\n", "fast": True}

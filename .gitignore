@@ -6,7 +6,6 @@ __pycache__/
 build/
 
 # rota run artifacts
-examples/**/dist/
 live-smoke-*/
 
 # tooling
